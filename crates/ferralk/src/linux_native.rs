@@ -759,6 +759,7 @@ fn parse_records_with_entry_kind(
     listing: &mut Listing,
     mut classify: impl FnMut(&Path, &OsStr, u8) -> io::Result<Option<(bool, bool)>>,
 ) -> io::Result<()> {
+    listing.admit_entries();
     for_each_record(records, |name, directory_type| {
         let name = OsStr::from_bytes(name);
         // An entry that vanished between the read and its stat costs that one

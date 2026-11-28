@@ -141,9 +141,18 @@ pub(crate) struct TraversalContext<'a> {
 /// they assemble the entry's path, which most entries of an extension-only
 /// query never need. A followed link is not known to be a file until it is
 /// resolved, so it is left to [`classify_entry`].
-pub(crate) fn rejected_by_extension(walker: &Walker, root: usize, entry: &ListedEntry) -> bool {
+///
+/// A reader that already applied the root's filter to `listing` answered the
+/// question for every plain file it kept, so those are not asked twice.
+pub(crate) fn rejected_by_extension(
+    walker: &Walker,
+    root: usize,
+    listing: &Listing,
+    entry: &ListedEntry,
+) -> bool {
     !entry.is_dir()
         && !(entry.is_symlink() && walker.options.follow_symlinks)
+        && !listing.admitted_by_reader(entry)
         && !walker.may_include_file(root, entry.name().as_encoded_bytes())
 }
 
@@ -270,7 +279,9 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
     #[cfg(windows)]
     let bytes = &glob_bytes_scratch[plan.relative_start.min(glob_bytes_scratch.len())..];
     let followed_link = entry.is_symlink() && walker.options.follow_symlinks;
-    if !context.extension_prefiltered && rejected_by_extension(walker, context.root, entry) {
+    if !context.extension_prefiltered
+        && rejected_by_extension(walker, context.root, context.listing, entry)
+    {
         return EntryAction::Skip;
     }
     if walker.options.skip_hidden && has_hidden_component(bytes) {

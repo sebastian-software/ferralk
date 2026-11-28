@@ -4399,6 +4399,9 @@ pub(crate) struct Listing {
     /// Entries dropped by `prefilter` in this listing, counted so the
     /// listing still reports how much the directory held.
     filtered: usize,
+    /// The reader passes this listing's entries through [`Listing::admit`]
+    /// with a prefilter in place; see [`Listing::admit_entries`].
+    admitted: bool,
 }
 
 #[derive(Debug)]
@@ -4486,6 +4489,7 @@ impl Listing {
     pub(crate) fn clear(&mut self) {
         self.len = 0;
         self.filtered = 0;
+        self.admitted = false;
         #[cfg(any(
             all(feature = "native-macos", target_os = "macos"),
             all(feature = "native-linux", target_os = "linux")
@@ -4551,6 +4555,22 @@ impl Listing {
             }
         }
         self.push(name, is_dir, is_symlink);
+    }
+
+    /// Declares that the reader adds every entry of this read through
+    /// [`Listing::admit`]. Once per batch rather than per entry, so the record
+    /// loop carries no bookkeeping.
+    pub(crate) fn admit_entries(&mut self) {
+        self.admitted = self.prefilter.is_some();
+    }
+
+    /// Whether the reader's [`Listing::admit`] already accepted this plain
+    /// file by name: true for every kept file except a link and a name with
+    /// a leading period, which `admit` keeps without asking.
+    pub(crate) fn admitted_by_reader(&self, entry: &ListedEntry) -> bool {
+        self.admitted
+            && !entry.is_symlink()
+            && entry.name().as_encoded_bytes().first() != Some(&b'.')
     }
 
     /// Entries the directory held, including the ones [`Listing::admit`]
@@ -4668,6 +4688,7 @@ fn read_portable_directory(
     listing: &mut Listing,
 ) -> std::io::Result<()> {
     listing.clear();
+    listing.admit_entries();
     for entry in fs::read_dir(directory)? {
         let entry = match entry {
             Ok(entry) => entry,
@@ -5200,6 +5221,7 @@ impl WalkStream {
             if rejected_by_extension(
                 &self.walker,
                 frame.task.root,
+                &frame.scratch.listing,
                 &frame.scratch.listing.entries()[index],
             ) {
                 continue;
@@ -5777,6 +5799,7 @@ impl<'walker> WalkState<'walker> {
             if rejected_by_extension(
                 self.walker,
                 frame.task.root,
+                &frame.scratch.listing,
                 &frame.scratch.listing.entries()[index],
             ) {
                 continue;

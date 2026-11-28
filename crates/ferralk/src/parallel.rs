@@ -1107,7 +1107,12 @@ fn walk_directory(
         }
         // Most entries of an extension-only query end here, before their
         // path is assembled.
-        if rejected_by_extension(&shared.walker, root, &worker.listing.entries()[index]) {
+        if rejected_by_extension(
+            &shared.walker,
+            root,
+            &worker.listing,
+            &worker.listing.entries()[index],
+        ) {
             continue;
         }
         // The entry's path exists only for as long as it is being decided
