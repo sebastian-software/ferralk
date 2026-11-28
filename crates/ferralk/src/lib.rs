@@ -1796,8 +1796,9 @@ enum FileFilter {
     Unprepared,
     /// Some include accepts a file whatever its extension, or there is none.
     AcceptAll,
-    /// A file is accepted only if its name ends in one of these.
-    Suffixes(ExtensionSuffixes),
+    /// A file is accepted only if its name ends in one of these. Shared with
+    /// the listings of this root, which apply it while they are read.
+    Suffixes(Arc<ExtensionSuffixes>),
 }
 
 #[derive(Debug, Clone)]
@@ -1863,10 +1864,10 @@ impl FileFilter {
                 mark(last.to_ascii_uppercase());
             }
         }
-        Self::Suffixes(ExtensionSuffixes {
+        Self::Suffixes(Arc::new(ExtensionSuffixes {
             suffixes,
             last_bytes,
-        })
+        }))
     }
 }
 
@@ -4391,6 +4392,13 @@ pub(crate) struct Listing {
     /// order, so a persistent stat failure cannot make those siblings
     /// disappear.
     deferred_errors: VecDeque<DeferredListingError>,
+    /// The extension filter of the root this directory belongs to. A reader
+    /// that knows an entry is a plain file drops it here when no include can
+    /// accept its name, so it never enters `entries`; see [`Listing::admit`].
+    prefilter: Option<Arc<ExtensionSuffixes>>,
+    /// Entries dropped by `prefilter` in this listing, counted so the
+    /// listing still reports how much the directory held.
+    filtered: usize,
 }
 
 #[derive(Debug)]
@@ -4477,6 +4485,7 @@ impl Listing {
     /// [`MAX_RETAINED_LISTING_ENTRIES`].
     pub(crate) fn clear(&mut self) {
         self.len = 0;
+        self.filtered = 0;
         #[cfg(any(
             all(feature = "native-macos", target_os = "macos"),
             all(feature = "native-linux", target_os = "linux")
@@ -4505,6 +4514,49 @@ impl Listing {
         {
             self.deferred_errors.shrink_to(MAX_RETAINED_DEFERRED_ERRORS);
         }
+    }
+
+    /// Applies the extension filter of the root the next directory belongs
+    /// to, or none. Cheap to call before every read: the filter is replaced
+    /// only when the root's differs.
+    pub(crate) fn set_prefilter(&mut self, filter: &FileFilter) {
+        match filter {
+            FileFilter::Suffixes(suffixes) => {
+                if !self
+                    .prefilter
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, suffixes))
+                {
+                    self.prefilter = Some(Arc::clone(suffixes));
+                }
+            }
+            FileFilter::Unprepared | FileFilter::AcceptAll => self.prefilter = None,
+        }
+    }
+
+    /// Adds one entry unless it is a plain file whose name no include can
+    /// accept. Such a file could only be skipped later: every other filter
+    /// can only skip it too, and none has a side effect. A name with a
+    /// leading period is always kept, so the ignore files a walk looks for in
+    /// the listing (in any spelling) stay visible.
+    pub(crate) fn admit(&mut self, name: &OsStr, is_dir: bool, is_symlink: bool) {
+        if !is_dir
+            && !is_symlink
+            && let Some(prefilter) = &self.prefilter
+        {
+            let bytes = name.as_encoded_bytes();
+            if bytes.first() != Some(&b'.') && !prefilter.accepts(bytes) {
+                self.filtered += 1;
+                return;
+            }
+        }
+        self.push(name, is_dir, is_symlink);
+    }
+
+    /// Entries the directory held, including the ones [`Listing::admit`]
+    /// dropped: the measure of how much work reading it was.
+    pub(crate) const fn listed(&self) -> usize {
+        self.len + self.filtered
     }
 
     /// Adds one entry, reusing the buffer left by the directory before.
@@ -4639,7 +4691,7 @@ fn read_portable_directory(
         // On Linux, `ReadDir` has already copied the readdir name into its own
         // CString as well. Native backends read names out of a buffer they own
         // and reach zero.
-        listing.push(&name, file_type.is_dir(), file_type.is_symlink());
+        listing.admit(&name, file_type.is_dir(), file_type.is_symlink());
     }
     Ok(())
 }
@@ -5077,6 +5129,9 @@ impl WalkStream {
             }
         };
         let mut scratch = self.scratch.pop().unwrap_or_default();
+        scratch
+            .listing
+            .set_prefilter(&self.walker.roots[task.root].file_filter);
         let read_result = backend.read_scheduled_directory(
             &task.path,
             &task.open,
@@ -5623,6 +5678,9 @@ impl<'walker> WalkState<'walker> {
         let path = task.path.as_path();
         let depth = task.depth;
         let is_root = depth == 0;
+        scratch
+            .listing
+            .set_prefilter(&self.walker.roots[task.root].file_filter);
         let read_result = backend.read_scheduled_directory(
             path,
             &task.open,
@@ -5871,6 +5929,42 @@ mod tests {
         },
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    /// A listing given its root's filter drops only plain files no include
+    /// can accept, counts them, and keeps directories, links and every name
+    /// with a leading period (the ignore files a walk looks for).
+    #[test]
+    fn a_prefiltered_listing_drops_only_rejected_plain_files() {
+        let mut walker = Walker::new(".").include("**/*.ts").expect("valid include");
+        walker.prepare_walk();
+        let mut listing = super::Listing::default();
+        listing.set_prefilter(&walker.roots[0].file_filter);
+        listing.admit(std::ffi::OsStr::new("a.ts"), false, false);
+        listing.admit(std::ffi::OsStr::new("b.js"), false, false);
+        listing.admit(std::ffi::OsStr::new("lib.js"), true, false);
+        listing.admit(std::ffi::OsStr::new("link.js"), false, true);
+        listing.admit(std::ffi::OsStr::new(".GITIGNORE"), false, false);
+        listing.admit(std::ffi::OsStr::new(".ignore"), false, false);
+        let kept = listing
+            .entries()
+            .iter()
+            .map(|entry| entry.name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(kept, ["a.ts", "lib.js", "link.js", ".GITIGNORE", ".ignore"]);
+        assert_eq!(listing.listed(), 6);
+        assert_eq!(listing.present_git_ignore_files(), [true, true]);
+
+        listing.clear();
+        assert_eq!(listing.listed(), 0);
+        let unfiltered = Walker::new(".");
+        listing.set_prefilter(&unfiltered.roots[0].file_filter);
+        listing.admit(std::ffi::OsStr::new("b.js"), false, false);
+        assert_eq!(
+            listing.entries().len(),
+            1,
+            "an unprepared walker filters nothing"
+        );
+    }
 
     /// The merged extension filter a walk builds must give every name the
     /// answer the includes give one by one.

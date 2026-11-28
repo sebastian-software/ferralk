@@ -986,6 +986,9 @@ fn prepare_directory(
             return None;
         }
     };
+    worker
+        .listing
+        .set_prefilter(&shared.walker.roots[root].file_filter);
     if let Err(source) = shared.backend.read_scheduled_directory(
         &path,
         &open,
@@ -1001,10 +1004,9 @@ fn prepare_directory(
     // capped, nothing reads `work_seen` anymore, so skip the atomic RMW to
     // avoid cross-core contention.
     if !shared.helpers_capped.load(Ordering::Relaxed) {
-        shared.work_seen.fetch_add(
-            worker.listing.entries().len() + DIRECTORY_WEIGHT,
-            Ordering::AcqRel,
-        );
+        shared
+            .work_seen
+            .fetch_add(worker.listing.listed() + DIRECTORY_WEIGHT, Ordering::AcqRel);
     }
     // The directory's own ignore files join the chain here. Every directory is
     // processed once, so every ignore file is read once, whatever the worker

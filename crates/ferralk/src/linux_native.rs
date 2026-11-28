@@ -496,6 +496,13 @@ fn read_directory_from_open_directory_with_read_batch(
             }
             Err(ReadBatchError::Io(error)) => return Err(NativeDirectoryReadError::Io(error)),
         };
+        // Only an empty batch ends the directory. A short batch does not, even
+        // on local filesystems that fill the buffer greedily: the kernel's
+        // `filldir64` also stops a batch early when a signal is pending for the
+        // reading thread (`if (prev_reclen && signal_pending(current))`), and
+        // a library cannot rule that out on its caller's thread. Taking a short
+        // read as EOF would save one call per directory and silently drop the
+        // rest of the listing whenever a signal arrives mid-read.
         if byte_count == 0 {
             return Ok(());
         }
@@ -757,7 +764,7 @@ fn parse_records_with_entry_kind(
         // An entry that vanished between the read and its stat costs that one
         // entry; the rest of the listing is still valid and is returned.
         match classify(directory, name, directory_type) {
-            Ok(Some((is_dir, is_symlink))) => listing.push(name, is_dir, is_symlink),
+            Ok(Some((is_dir, is_symlink))) => listing.admit(name, is_dir, is_symlink),
             Ok(None) => {}
             Err(error) => defer_entry_stat_error(listing, directory.join(name), error)?,
         }
