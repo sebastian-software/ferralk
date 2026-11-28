@@ -797,7 +797,12 @@ fn for_each_record(
         // the end of the record, so a valid terminating NUL may be its final
         // byte. Search the entire name-and-padding region.
         let name_and_padding = &record[NAME_OFFSET..record_length];
-        let Some((name_length, has_separator)) = name_length_and_separator(name_and_padding) else {
+        let scanned = if record_length.is_multiple_of(8) {
+            record_name_length_and_separator(&record[..record_length])
+        } else {
+            name_length_and_separator(name_and_padding)
+        };
+        let Some((name_length, has_separator)) = scanned else {
             return Err(malformed_record());
         };
         let name = &name_and_padding[..name_length];
@@ -815,6 +820,50 @@ fn for_each_record(
     Ok(())
 }
 
+/// [`name_length_and_separator`] for a whole record whose length is a
+/// multiple of eight, as the kernel writes every one.
+///
+/// The name starts at byte 19, three bytes into the record's third word, and
+/// the record ends on a word boundary, so whole words from byte 16 cover the
+/// name and its padding with no byte loop for a tail. The three header bytes
+/// in the first word are set to `0xff`, which is neither a terminator nor a
+/// separator.
+fn record_name_length_and_separator(record: &[u8]) -> Option<(usize, bool)> {
+    const HEADER_BYTES: u64 = 0x00ff_ffff;
+    let (words, rest) = record.get(RECORD_LENGTH_OFFSET..)?.as_chunks::<8>();
+    debug_assert!(rest.is_empty(), "the record length is a multiple of eight");
+    let mut has_separator = false;
+    for (index, &word) in words.iter().enumerate() {
+        let mut word = u64::from_le_bytes(word);
+        if index == 0 {
+            word |= HEADER_BYTES;
+        }
+        let terminators = zero_bytes(word);
+        let separators = zero_bytes(word ^ SEPARATORS);
+        if terminators != 0 {
+            let lowest = terminators.trailing_zeros();
+            has_separator |= separators & ((1_u64 << lowest) - 1) != 0;
+            let in_words = index * 8 + (lowest / 8) as usize;
+            return Some((
+                in_words - (NAME_OFFSET - RECORD_LENGTH_OFFSET),
+                has_separator,
+            ));
+        }
+        has_separator |= separators != 0;
+    }
+    None
+}
+
+const SEPARATORS: u64 = u64::from_ne_bytes([b'/'; 8]);
+
+/// The classic "has a zero byte" word test: the high bit of every zero byte
+/// is set, and possibly of bytes above the lowest zero byte, never below it.
+const fn zero_bytes(word: u64) -> u64 {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+    word.wrapping_sub(ONES) & !word & HIGH_BITS
+}
+
 /// Length of the NUL-terminated name at the start of `bytes`, and whether a
 /// separator occurs before the terminator; `None` without a terminator.
 ///
@@ -827,11 +876,6 @@ fn for_each_record(
 /// a genuine match, never below one, so the lowest flagged byte is exact and
 /// a separator counts only when its flag lies below the terminator's.
 fn name_length_and_separator(bytes: &[u8]) -> Option<(usize, bool)> {
-    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
-    const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
-    const SEPARATORS: u64 = u64::from_ne_bytes([b'/'; 8]);
-    let zero_bytes = |word: u64| word.wrapping_sub(ONES) & !word & HIGH_BITS;
-
     let mut has_separator = false;
     let (words, remainder) = bytes.as_chunks::<8>();
     let mut start = 0;
@@ -925,7 +969,7 @@ mod tests {
         parse_records_from_open_directory, read_directory,
         read_directory_from_open_directory_with_read_batch,
         read_open_directory_with_portable_fallback, read_portable_directory_from_open_file,
-        unsupported_is_latched_for,
+        record_name_length_and_separator, unsupported_is_latched_for,
     };
 
     static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
@@ -1719,6 +1763,18 @@ mod tests {
                             reference(&bytes),
                             "filler {filler:#04x}, terminator {terminator}, separator {separator}"
                         );
+                        // The whole-record scanner reads the same region
+                        // through a record of that size.
+                        if (NAME_OFFSET + length).is_multiple_of(8) {
+                            let mut record = vec![0x5a_u8; NAME_OFFSET];
+                            record.extend_from_slice(&bytes);
+                            assert_eq!(
+                                record_name_length_and_separator(&record),
+                                reference(&bytes),
+                                "record of {} bytes",
+                                record.len()
+                            );
+                        }
                         // A second terminator right after the first must not
                         // move the answer.
                         if terminator + 1 < length && terminator + 1 != separator {
