@@ -25,16 +25,30 @@ releases.
   1.0, an MSRV bump is a minor release with a changelog entry.
 - Windows as a tier-2 portable target: the `std::fs` backend and full matching
   correctness are tested in CI. Windows has no native backend commitment.
+- Directory backend selection on Linux
+  ([ADR-0010, amended 2026-11-29](adr/0010-portable-1.0-native-backends-macos-then-linux.md)):
+  the default features include `native-linux`, which reads directories
+  through the native Linux backend, and `default-features = false` selects the
+  portable `std::fs` backend there instead. The feature name, its place among
+  the default features and the opt-out are covered: a 1.x release does not
+  rename or remove `native-linux` and does not make the opt-out stop selecting
+  the portable backend. Both backends return the same entries for the same
+  walk, checked by the corpus and the native parity suite, and the native one
+  falls back to the portable reader at runtime when the kernel refuses
+  `getdents64`. On other platforms `native-linux` selects nothing.
 
 ## Explicitly outside the 1.x contract
 
 - Performance, benchmark numbers, allocation counts, descriptor budgets, and
   internal batching or scheduling mechanisms. They are measured for
   regressions but are not compatibility promises.
-- The `native-linux` and `native-macos` feature names and everything selected
-  by them. They are experimental backend work under ADR-0010 and may be
-  changed or removed in a 1.x minor release. The default portable backend is
-  the stable contract.
+- How the native Linux backend reads a directory: the syscalls it issues,
+  its buffer sizes, batching and descriptor use. Only its selection and its
+  results are covered.
+- The `native-macos` feature name and everything it selects. It is
+  experimental backend work under ADR-0010 and may be changed or removed in a
+  1.x minor release; on macOS the default portable backend is the stable
+  contract.
 - The `unstable-test-hooks` feature and every item enabled only by it. It
   exists for the repository's corpus and fuzz harnesses and is not a consumer
   API.

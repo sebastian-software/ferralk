@@ -14,7 +14,7 @@ Decisions from the end-to-end design review of 2026-08-18 (see
 | [0007](0007-differential-corpus-and-dev-time-oracle.md) | JSONL differential corpus, oracle as dev-time tool |
 | [0008](0008-simd-via-memchr-primitives.md) | SIMD via memchr primitives (Ferroni playbook) |
 | [0009](0009-own-work-stealing-scheduler.md) | Own work-stealing scheduler (no WalkParallel, no rayon) |
-| [0010](0010-portable-1.0-native-backends-macos-then-linux.md) | Portable-only 1.0; native backends macOS → Linux; Windows tier 2 |
+| [0010](0010-portable-1.0-native-backends-macos-then-linux.md) | Portable-only 1.0; native backends macOS → Linux; Windows tier 2 (Linux native by default since the 2026-11-29 amendment) |
 | [0011](0011-posix-conservative-walker-defaults.md) | POSIX-conservative walker defaults |
 | [0012](0012-ferroni-repository-blueprint.md) | Ferroni repository blueprint for tooling (reference point amended to the family baseline; standards onboarding removed 2026-09-25) |
 | [0013](0013-no-glob-to-regex-translation.md) | Dedicated glob matcher — no glob-to-regex translation |

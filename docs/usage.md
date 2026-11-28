@@ -641,25 +641,39 @@ With `skip_hidden` enabled no hidden path survives long enough for
 
 ## Platform support
 
-The portable backend uses `std::fs` on Linux, macOS, and Windows. Experimental
-native backends are feature-gated:
+On Linux the default build reads directories through the native `getdents64`
+backend; on macOS and Windows it uses the portable `std::fs` backend. The
+selection is part of the [1.x contract](stability.md):
 
 ```toml
-ferralk = { version = "1.2.1", features = ["native-linux"] } # x-release-please-version
+# Linux: native backend (the default).
+ferralk = "1.2.1" # x-release-please-version
+
+# Linux: portable std::fs backend instead.
+ferralk = { version = "1.2.1", default-features = false } # x-release-please-version
 ```
 
-`native-linux` applies only on Linux and `native-macos` only on macOS; other
-platforms retain the portable backend. The feature names and everything they
-select are experimental and explicitly outside the 1.x semver contract: they
-may be renamed or removed in a minor release. See the
-[stability contract](stability.md) and ADR-0010 for the rollout policy. The
-default portable backend remains the stable target. `native-macos` links
-Darwin's private `__getdirentries64`
-stub: it is what libc's `readdir` uses today, but it is not an Apple public API
-and can be rejected by App Store private-symbol checks. App-Store-distributed
-applications should keep the default portable backend. If a filesystem or a
-future OS refuses the native call at runtime, Ferralk maps that refusal to the
-portable fallback; this preserves correctness but not native performance.
+`native-linux` is a default feature that selects nothing outside Linux, so a
+cross-platform manifest needs no target-specific line. Both backends return
+the same entries for the same walk. If the kernel refuses `getdents64`
+(`ENOSYS`, for example under a restrictive seccomp profile), Ferralk reads that
+directory, and every later one in the process, with the portable reader; this
+keeps the results and gives up the native speed. Keep the portable backend
+with `default-features = false` when a policy forbids the native reader's
+`unsafe` code. In that case, list any other feature you need explicitly.
+
+`native-macos` remains opt-in and experimental, outside the 1.x contract:
+
+```toml
+ferralk = { version = "1.2.1", features = ["native-macos"] } # x-release-please-version
+```
+
+It links Darwin's private `__getdirentries64` stub: it is what libc's
+`readdir` uses today, but it is not an Apple public API and can be rejected by
+App Store private-symbol checks. App-Store-distributed applications should
+keep the default portable backend. If a filesystem or a future OS refuses the
+native call at runtime, Ferralk maps that refusal to the portable fallback.
+See ADR-0010 for the rollout policy.
 
 On Unix, a native no-follow walk opens scheduled non-root directories with
 `O_NOFOLLOW`, closing the directory-to-symlink replacement window at the final

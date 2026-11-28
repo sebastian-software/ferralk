@@ -81,5 +81,7 @@ your own users, and the [migration guide](/guide/migration/) when moving from
 - [Standalone matcher on docs.rs](https://docs.rs/ferralk-glob)
 - [Runnable examples in the repository](https://github.com/sebastian-software/ferralk/tree/main/crates/ferralk/examples)
 
-The stable portable backend is the default. Experimental native backends and
-their feature names are outside the [1.x compatibility contract](/reference/stability/).
+On Linux the default build uses the native `getdents64` backend, and
+`default-features = false` keeps the portable one; both are part of the
+[1.x compatibility contract](/reference/stability/). macOS and Windows use the
+portable backend. The experimental `native-macos` feature is outside it.

@@ -15,7 +15,7 @@ platforms and under the sanitizers.
 | Platform | Backend | Exercised by |
 | --- | --- | --- |
 | macOS | `getdirentries64`, behind `native-macos` | macOS native and AddressSanitizer jobs, every pull request |
-| Linux | `getdents64`, behind `native-linux` | Linux native, AddressSanitizer and Miri jobs, every pull request |
+| Linux | `getdents64`, the default (`native-linux`); portable with `default-features = false` | Linux native, AddressSanitizer and Miri jobs, the default and the portable Linux test jobs, every pull request |
 | Windows | Portable reader only | Windows test job, every pull request |
 
 Both native backends degrade per entry rather than per directory, and fall back

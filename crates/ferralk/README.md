@@ -41,8 +41,10 @@ Paths remain native `Path` values throughout traversal; use
 `WalkEntry::path_bytes()` only when passing a path to a byte-first matcher.
 Hidden-entry matching, symlink following, Git ignores, metadata, and sorting
 are off until asked for, and recoverable errors are collected next to the
-entries by default. Portable `std::fs` traversal is the default, with optional
-native Linux and macOS backends for platform-specific performance work.
+entries by default. On Linux the default build reads directories through a
+native `getdents64` backend (`default-features = false` keeps portable
+`std::fs` traversal); macOS and Windows use the portable backend, with an
+optional native macOS backend.
 
 See the [crate documentation](https://docs.rs/ferralk) for the full API and
 [tested recipes](https://docs.rs/ferralk/latest/ferralk/#recipes) (Git ignore

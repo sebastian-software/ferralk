@@ -34,7 +34,7 @@ body:
       placeholder: |
         Linux 6.12, x86_64
         Rust 1.98.0
-        ext4, features = ["native-linux"]
+        ext4, default features (or default-features = false)
     validations:
       required: true
 

@@ -169,9 +169,10 @@ seeded `rust-toolchain.toml` selects a pinned stable release for everything else
 pin changes the rustdoc JSON the public API snapshots are rendered from, so a
 bump regenerates `docs/api/` in the same pull request.
 
-Changes to the native backends also need `--features native-macos` or
-`--features native-linux` on the platform that has them; the corresponding CI
-jobs are the gate for the other one.
+Changes to the native backends also need `--features native-macos` on macOS,
+or a Linux run in both modes: the default build, which is native there, and
+`--no-default-features`, which is portable. The corresponding CI jobs are the
+gate for the other platform.
 
 ## The Ferramenta family block
 
