@@ -3900,8 +3900,9 @@ mod tests {
     /// Each is a case where the `ignore` crate does not reproduce Git, verified
     /// against `git check-ignore` and recorded in `corpus/ignore.jsonl`. Any
     /// other disagreement is a bug in this layer, which is what the test below
-    /// turns into a failure.
-    const DELIBERATE: &[&str] = &["*.[[:digit:]]", "*.{ts,tsx}", "file[[:upper:]].txt"];
+    /// turns into a failure. `ignore` 0.4.35 reads POSIX classes such as
+    /// `[[:digit:]]` the way Git does, so those rules left this list.
+    const DELIBERATE: &[&str] = &["*.{ts,tsx}"];
 
     /// The candidate as the walker hands it over: the whole path in glob bytes.
     fn candidate(root: &Path, path: &str) -> Vec<u8> {

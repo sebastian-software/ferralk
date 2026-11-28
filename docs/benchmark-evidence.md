@@ -12,6 +12,127 @@ request whose walk executes more instructions than its merge base by more than
 a documented margin. [Deferred follow-up](external-release-gates.md) records the
 same distinction for releases.
 
+The [current comparison](#current-comparison-2026-11-28) below is the one the
+README and ferralk.dev publish. Everything after it is method, history and
+the experiments behind individual decisions; each dated section says what it
+measured against.
+
+## Current comparison, 2026-11-28
+
+Three real repositories, pinned to release tags, and the libraries people
+actually reach for, on one runner. The repositories are listed in
+[`tools/bench/repos/repos.json`](../tools/bench/repos/repos.json), cloned by
+[`fetch.sh`](../tools/bench/repos/fetch.sh), and walked by
+[`walker_repos`](../tools/bench/benches/walker_repos.rs) and the Node.js
+harness's `--repos` mode. Lower is better.
+
+| | |
+| --- | --- |
+| Runner | Blacksmith `blacksmith-4vcpu-ubuntu-2404`: 4 vCPU Intel Xeon under KVM, Linux 6.6, ext4 |
+| Ferralk version | 1.2.1 at `801cb9a`, the default build (portable backend) |
+| Toolchains | rustc 1.99.1, release profile; Node.js 26.13.1 |
+| Rust libraries | zlob 1.8.3, `ignore` 0.4.35, `jwalk` 0.9.0, `globset` 0.4.22, `walkdir` 2.5.1 |
+| Node.js libraries | `tinyglobby` 0.2.17, `fast-glob` 3.3.3, `glob` 14.0.6, `fdir` 6.5.0 + `picomatch` 4.0.7 |
+| Threads | 4 for every parallel arm |
+| Method | Three independent jobs on fresh runners ([run 46183679533](https://github.com/sebastian-software/ferralk/actions/runs/46183679533)). A cell is the median of the three jobs' Criterion point estimates, or for Node.js of the three jobs' medians of ten samples. Warm cache. |
+
+| Repository | Tag | Files | Every folder | Matches | Named folders | Matches |
+| --- | --- | ---: | --- | ---: | --- | ---: |
+| [Linux kernel](https://github.com/torvalds/linux) | v7.3 | 95,514 | `**/*.{c,h}` | 64,544 | `{fs,net}/**/*.{c,h}` | 3,916 |
+| [React](https://github.com/facebook/react) | v19.3.1 | 7,106 | `**/*.{js,ts,tsx}` | 4,416 | `packages/{react-dom,react-reconciler}/**/*.js` | 397 |
+| [Home Assistant](https://github.com/home-assistant/core) | 2026.11.3 | 30,132 | `**/*.py` | 20,291 | `homeassistant/**/*.py` | 10,914 |
+
+Every arm has to return the same files before it is timed. The clones drop
+`.git`, every other hidden entry and every symbolic link, because the
+libraries disagree on whether `*` sees a hidden name and whether a link to a
+file counts as a file. Every arm counts files only: React has a snapshot
+directory named `page.spec.ts`. On that query `tinyglobby` also returns the 13
+files inside it, 4,429 instead of 4,416, so it is reported and not timed
+there.
+
+### Search named folders
+
+| Library | Linux kernel | React | Home Assistant |
+| --- | ---: | ---: | ---: |
+| Ferralk | **0.55 ms** | **0.15 ms** | 2.26 ms |
+| zlob 1.8.3 | 8.40 ms | 0.30 ms | **1.50 ms** |
+| `ignore`, pruning written by hand | 2.60 ms | 1.18 ms | 5.25 ms |
+| `ignore`, globs as overrides | 17.08 ms | 2.89 ms | 7.56 ms |
+| `jwalk` + `globset` | 31.95 ms | 2.90 ms | 11.99 ms |
+| `walkdir` + `globset`, serial | 43.85 ms | 3.81 ms | 19.77 ms |
+| `tinyglobby` (Node.js) | 1.58 ms | 0.42 ms | 9.12 ms |
+| `fast-glob` (Node.js) | 2.65 ms | 0.47 ms | 13.60 ms |
+| `glob` (Node.js) | 3.30 ms | 0.62 ms | 15.00 ms |
+| `fdir` + `picomatch` (Node.js) | 29.90 ms | 3.70 ms | 15.07 ms |
+
+### Search every folder
+
+| Library | Linux kernel | React | Home Assistant |
+| --- | ---: | ---: | ---: |
+| Ferralk | 11.78 ms | 1.23 ms | 4.55 ms |
+| zlob 1.8.3 | **6.83 ms** | **0.76 ms** | **2.86 ms** |
+| `ignore`, globs as overrides | 20.31 ms | 4.01 ms | 7.68 ms |
+| `jwalk` + `globset` | 34.54 ms | 3.49 ms | 11.35 ms |
+| `walkdir` + `globset`, serial | 52.89 ms | 4.41 ms | 19.06 ms |
+| `fdir` + `picomatch` (Node.js) | 42.32 ms | 4.70 ms | 16.64 ms |
+| `tinyglobby` (Node.js) | 47.84 ms | — | 21.34 ms |
+| `fast-glob` (Node.js) | 84.99 ms | 7.41 ms | 31.99 ms |
+| `glob` (Node.js) | 125.23 ms | 10.40 ms | 40.19 ms |
+
+With the `native-linux` backend Ferralk takes 9.50, 1.13 and 3.55 ms here,
+and 0.49, 0.13 and 1.90 ms for the named folders. Serial Ferralk takes 1.44,
+0.21 and 6.07 ms for the named folders: on the kernel and React one thread is
+ahead of every parallel arm, zlob included.
+
+### Match one path
+
+`src/deep/nested/main.txt` and `src/deep/nested/main.rs` against
+`src/**/*.rs`, compiled once outside the loop. One job on the same runner
+profile ([run 46172914942](https://github.com/sebastian-software/ferralk/actions/runs/46172914942)),
+at `4137a50`; Rust rows are Criterion point estimates, Node.js rows medians of
+fifteen samples of 100,000 matches.
+
+| Library | Match | Non-match |
+| --- | ---: | ---: |
+| Ferralk | **7 ns** | **2 ns** |
+| zlob 1.8.3 | 21 ns | **2 ns** |
+| `wax` | 19 ns | 18 ns |
+| `globset` | 33 ns | 33 ns |
+| `fast-glob` (Rust) | 77 ns | 87 ns |
+| `picomatch` (Node.js) | 47.9 ns | 55.2 ns |
+| `micromatch` (Node.js) | 49.5 ns | 55.2 ns |
+| `minimatch` (Node.js) | 55.9 ns | 44.6 ns |
+
+### Reading these
+
+- **Where the pattern names its folders, Ferralk opens only those.** On the
+  kernel that is 0.55 ms against 2.60 ms for `ignore` with the pruning written
+  by hand and 8.40 ms for zlob, which reads the whole tree for this query.
+  The margin depends on how much the named folders leave out: Home
+  Assistant's `homeassistant/` holds more than half the project, and there
+  zlob is ahead.
+- **Where every folder has to be read, zlob 1.8 is ahead**, by 1.6–1.7x on
+  the default build and 1.2–1.5x with `native-linux`. The
+  [zlob 1.8 research](https://github.com/sebastian-software/ferralk/pull/527)
+  traces most of that to user-space work per entry: the syscalls are nearly
+  the same. Ferralk is
+  ahead of every other Rust crate and every Node.js library here.
+- **Matching is the widest margin**: 7 ns against 19–33 ns for the compiled
+  Rust matchers and about 50 ns for the Node.js ones.
+- **One runner and one cache state.** The same jobs on Blacksmith's macOS
+  profile (`blacksmith-6vcpu-macos-26`, an Apple M4 Pro VM) spread by up to
+  40% between jobs, so they are context, not a published row: there Ferralk
+  is ahead on the kernel's and React's named folders, level with zlob on Home
+  Assistant's, and level with it within that spread on every-folder searches.
+  The kernel has a dozen files that differ only in case, which the macOS
+  file system folds together.
+
+The [comparison on the generated 53,601-file tree](#engine-comparison-repository-shape)
+and the [M1 Pro comparison of 2026-09-04](#expanded-library-comparison-on-this-machine-2026-09-04-refreshed)
+remain below as history. They measured zlob 1.6.5 on a laptop, which is why
+they read differently: on the same Linux runner zlob 1.6.5 is already
+slightly ahead of Ferralk's native backend on the full-tree search.
+
 ## The lanes
 
 | Lane | What it measures | Where | Gating |
@@ -26,7 +147,8 @@ same distinction for releases.
 | Engine comparison | One repository shape with unscoped include, scoped include, include-plus-exclude, and gitignore-pruned queries | [`walker_palamedes.rs`](../tools/bench/benches/walker_palamedes.rs), locally on demand and by manual dispatch of [`walker-bench.yml`](../.github/workflows/walker-bench.yml) on Linux | No |
 | Thread scaling | Ferralk and, when enabled, zlob over the unscoped 53k-file query at 1, 2, 4, 8, and `available_parallelism` threads; the evidence behind the default worker budget | [`walker_palamedes.rs`](../tools/bench/benches/walker_palamedes.rs) with `thread-sweep`, local or manual zlob dispatch | No |
 | zlob ablations | Ferralk and zlob on one fixed fixture, split into traversal, filtering, result retention, and path-representation costs | [`walker_zlob_ablation.rs`](../tools/bench/benches/walker_zlob_ablation.rs), run on demand | No |
-| zlob context | The matcher smoke fixture and 53k-file engine comparison against zlob 1.6.5 | [`zlob-benchmark.yml`](../.github/workflows/zlob-benchmark.yml), manual dispatch on Linux only | No |
+| Published comparison | The walker on the Linux kernel, React and Home Assistant, and the matcher, against zlob, `ignore`, `jwalk`, `walkdir`, `globset`, `wax` and the Node.js libraries | [`zlob-benchmark.yml`](../.github/workflows/zlob-benchmark.yml), manual dispatch on Blacksmith Linux and macOS, three jobs each | No |
+| zlob context | The 53k-file engine comparison, thread sweep and ablations against zlob 1.8.3 | [`walker_palamedes.rs`](../tools/bench/benches/walker_palamedes.rs) and [`walker_zlob_ablation.rs`](../tools/bench/benches/walker_zlob_ablation.rs) with `zlob-oracle`, run on demand | No |
 | Node.js ecosystem context | The same matcher cases and repository-shaped walker fixture against current locked Node libraries | [`tools/bench/node`](../tools/bench/node), run on demand | No |
 
 **Why the timing lanes measure wall time.** An earlier revision ran the matcher
@@ -209,7 +331,7 @@ cargo bench -p bench --bench walker_palamedes --features thread-sweep -- \
   thread_sweep/ --output-format bencher --noplot
 ```
 
-Node.js ecosystem context requires the exact Node 26.8.1 version recorded in
+Node.js ecosystem context requires the exact Node 26.13.1 version recorded in
 the harness package. Install the locked dependencies once, then run the
 self-validating harness:
 
@@ -217,6 +339,17 @@ self-validating harness:
 cd tools/bench/node
 npm ci
 npm run bench
+```
+
+The [current comparison](#current-comparison-2026-11-28) walks real
+repositories. Clone them once at their pinned tags, then point both harnesses
+at the directory:
+
+```sh
+tools/bench/repos/fetch.sh target/bench-repos
+FERRALK_BENCH_REPOS=target/bench-repos cargo bench -p bench --bench walker_repos \
+  --features zlob-oracle -- --output-format bencher --noplot
+(cd tools/bench/node && node bench.mjs --repos ../../../target/bench-repos)
 ```
 
 **Both walker benches measure the portable backend unless a feature says
@@ -235,14 +368,12 @@ produced no number that said so. The walker wall-time lane now runs one job per
 backend, macOS included; the engine comparison stays portable-only in CI and is
 compared against a native build locally.
 
-Optional zlob context, which needs **Zig 0.16** and libclang because the pinned
-zlob Rust crate 1.6.5 builds through `build.rs` and bindgen:
+Optional zlob context. The zlob crate 1.8.3 links a prebuilt library on
+Linux, macOS, Windows and the BSDs, so no Zig is needed; building it from
+source takes Zig 0.17.1. The 2026-09-04 tables below used zlob 1.6.5, which
+built from source with Zig 0.16 and libclang:
 
 ```sh
-# macOS setup used for the current local run: Zig plus Xcode's libclang.
-brew install zig
-export LIBCLANG_PATH=/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib
-
 cargo bench -p bench --bench walker_palamedes --features zlob-oracle,thread-sweep
 cargo bench -p bench --bench walker_zlob --features zlob-oracle
 cargo bench -p bench --bench walker_zlob_ablation --features native-macos,zlob-oracle
@@ -251,21 +382,21 @@ cargo bench -p bench --bench matcher_zlob --features zlob-oracle
 
 zlob is context, never a baseline anything depends on: its benches are behind
 the `zlob-oracle` feature, its workflow is manual dispatch only, and no
-automatic lane requires Zig. The dispatch workflow includes `walker_palamedes`
-with `thread-sweep`, so its Rust and zlob arms provide same-invocation Linux
-ratios and scaling curves over the 53k-file tree.
+automatic lane requires it. The dispatch workflow measures the
+[current comparison](#current-comparison-2026-11-28); `walker_palamedes` with
+`thread-sweep` gives same-invocation ratios and scaling curves over the 53k-file
+tree when run on demand.
 
 The two zlob versions on this page are deliberate. The semantic oracle in
 [`tools/oracle`](../tools/oracle/Cargo.toml) is pinned to the 1.6.3 source
 commit recorded in [NOTICE](../NOTICE) and
 [ADR-0007](adr/0007-differential-corpus-and-dev-time-oracle.md), so an upstream
 release can never move the corpus expectations under it; the performance
-harness in [`tools/bench`](../tools/bench/Cargo.toml) declares caret `1.6.5`
+harness in [`tools/bench`](../tools/bench/Cargo.toml) declares caret `1.8.3`
 (per [ADR-0021](adr/0021-dependency-range-policy.md)), the latest
 registry release, because a speed comparison is only useful against what a
-consumer would install today. Cargo keeps the two 1.6.x packages apart because
-one comes from Git and the other from the registry. The current local run used
-Zig 0.16.0 and Apple libclang 21.0.0 from Xcode.
+consumer would install today. Cargo keeps the two packages apart because one
+comes from Git and the other from the registry.
 
 The engine-comparison measurements in the next section were taken with:
 
@@ -278,6 +409,9 @@ The engine-comparison measurements in the next section were taken with:
 | Method | Criterion point estimate; the thread-count sweep is the median of three full runs |
 
 ## Engine comparison, repository shape
+
+*History: measured 2026-09-04 against zlob 1.6.5 on an Apple M1 Pro. The
+[current comparison](#current-comparison-2026-11-28) supersedes its rankings.*
 
 The RFC that started this project opened with one local measurement of a
 50,000-file tree — serial `ignore + globset` at 2,355 ms, `ignore` parallel with
@@ -372,6 +506,9 @@ The portable one. `cargo bench -p bench --bench walker_palamedes` compiles
 directories through `std::fs`, on macOS as everywhere else.
 
 ## Expanded library comparison on this machine, 2026-09-04 (refreshed)
+
+*History: superseded by the [current comparison](#current-comparison-2026-11-28),
+which measures zlob 1.8.3 and real repositories on a Blacksmith runner.*
 
 The comparison was refreshed on the current checkout. It covers four popular
 Rust libraries plus zlob as the optional cross-language reference, and now
