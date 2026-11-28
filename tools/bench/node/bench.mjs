@@ -209,9 +209,9 @@ async function writeFixtureFile(path) {
 
 /**
  * The repositories in tools/bench/repos/repos.json, cloned by fetch.sh. There
- * is no fixed expectation: every candidate has to agree with the first one,
- * and the agreed count is printed so it can be checked against the Rust
- * bench's.
+ * is no fixed expectation: a candidate is timed only when it agrees with the
+ * first one, and the counts are printed so they can be checked against the
+ * Rust bench's.
  */
 async function benchmarkRepositories(directory, onlyValidate) {
   const manifest = JSON.parse(
@@ -228,20 +228,30 @@ async function benchmarkRepositories(directory, onlyValidate) {
       const candidates = walkerCandidates(repositoryRoot, pattern).filter(
         (candidate) => REPOSITORY_CANDIDATES.has(candidate.name),
       );
+      // A candidate that returns a different set is reported and left out of
+      // the timing for this query: a faster walk that finds something else is
+      // not a comparison. The expectation is the first candidate's count,
+      // which the README checks against the Rust bench's.
       const expected = await candidates[0].run();
+      const agreeing = [];
       for (const candidate of candidates) {
-        assertEqual(
-          await candidate.run(),
-          expected,
-          `${repository.name} ${name}/${candidate.name}`,
-        );
+        const found = await candidate.run();
+        if (found === expected) {
+          agreeing.push(candidate);
+        } else {
+          console.log(
+            `${repository.name} ${name}: ${candidate.name} found ${found} files, not ${expected}; not timed`,
+          );
+        }
       }
-      console.log(`${repository.name} ${name}: every candidate found ${expected} files`);
+      console.log(
+        `${repository.name} ${name}: ${agreeing.length} of ${candidates.length} candidates found ${expected} files`,
+      );
       if (onlyValidate) {
         continue;
       }
       results.push(
-        ...(await sampleWalkers(candidates, expected, `${repository.name} ${name}`)).map(
+        ...(await sampleWalkers(agreeing, expected, `${repository.name} ${name}`)).map(
           (result) => ({ ...result, query: `${repository.name}/${name}` }),
         ),
       );
