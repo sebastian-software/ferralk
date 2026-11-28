@@ -6,7 +6,8 @@
 //! kernel, React and Home Assistant, each at a pinned release tag — so the
 //! tree is one nobody here designed. `tools/bench/repos/fetch.sh` clones them
 //! and removes hidden entries and symbolic links, the two places where the
-//! libraries' defaults disagree on what counts.
+//! libraries' defaults disagree on what counts. Every arm counts files only:
+//! React has a snapshot directory named `page.spec.ts`.
 //!
 //! Each repository gets two queries: one that has to read every folder, and
 //! one that names the folders it searches. Every arm runs once first and has
@@ -168,7 +169,7 @@ fn ferralk_walk(root: &Path, pattern: &str, threads: usize) -> usize {
         .threads(threads)
         .include(pattern)
         .expect("benchmark include is valid")
-        .options(WalkOptions::default())
+        .options(WalkOptions::default().files_only(true))
         .collect()
         .expect("benchmark walk succeeds")
         .entries()
@@ -260,7 +261,7 @@ fn zlob_walk(root: &Path, pattern: &str, threads: usize) -> usize {
 
     let mut walker = ZlobWalkBuilder::new(root).expect("benchmark root is valid");
     walker
-        .options(WalkFlags::empty())
+        .options(WalkFlags::NO_REPORT_DIRS)
         .threads(threads)
         .include(pattern)
         .expect("benchmark include is valid")
