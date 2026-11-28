@@ -19,7 +19,7 @@ zlob-oracle = ["dep:zlob"]
 # dependencies.
 ferralk = { path = "../.." }
 ferralk-glob = { path = "../../crates/ferralk-glob" }
-zlob = { version = "1.6.5", optional = true }
+zlob = { version = "1.8.3", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
