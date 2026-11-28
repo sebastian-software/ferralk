@@ -82,6 +82,7 @@ dependencies = [
  "globwalk",
  "ignore",
  "jwalk",
+ "serde_json",
  "walkdir",
  "wax",
  "zlob 1.8.3",

@@ -28,6 +28,7 @@ globwalk = "0.9.1"
 globset = "0.4.20"
 ignore = "0.4.33"
 jwalk = "0.9.0"
+serde_json.workspace = true
 walkdir = "2.5.0"
 wax = "0.7.0"
 
@@ -45,6 +46,10 @@ harness = false
 
 [[bench]]
 name = "walker_palamedes"
+harness = false
+
+[[bench]]
+name = "walker_repos"
 harness = false
 
 [[bench]]
