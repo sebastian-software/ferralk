@@ -1798,6 +1798,10 @@ pub struct Walker {
     git_ignore_case: Option<bool>,
     git_precompose_unicode: Option<bool>,
     wildcard_mode: WildcardMode,
+    /// The worker budget, or 0 for the default, which is resolved when a walk
+    /// starts: probing the host costs a handful of system calls (CPU affinity
+    /// and cgroup limits), which a walker built per small walk or given an
+    /// explicit budget should not pay.
     threads: usize,
 }
 
@@ -1863,7 +1867,7 @@ impl Walker {
             git_ignore_case: None,
             git_precompose_unicode: None,
             wildcard_mode: WildcardMode::default(),
-            threads: thread_budget::default_threads(),
+            threads: 0,
         }
     }
 
@@ -2719,6 +2723,7 @@ impl Walker {
         backend: &B,
         visitor: EntryVisitor<'_>,
     ) -> Result<WalkResult, WalkError> {
+        self.resolve_default_threads();
         if self.is_cancelled() {
             return Ok(WalkResult {
                 entries: Vec::new(),
@@ -2854,8 +2859,17 @@ impl Walker {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn stream_parallel(mut self) -> ParallelWalkStream {
+        self.resolve_default_threads();
         self.reset_filesystems();
         ParallelWalkStream::new(self)
+    }
+
+    /// Replaces the "default budget" marker with the host's default, once per
+    /// walk and only for a walker that was given no budget.
+    fn resolve_default_threads(&mut self) {
+        if self.threads == 0 {
+            self.threads = thread_budget::default_threads();
+        }
     }
 
     fn reset_filesystems(&mut self) {
