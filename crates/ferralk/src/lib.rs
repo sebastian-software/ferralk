@@ -631,6 +631,7 @@ pub use parallel_stream::ParallelWalkStream;
 
 use classify::{
     DirectoryTask, EmittedEntry, EntryAction, RootTask, TraversalContext, classify_entry,
+    rejected_by_extension,
 };
 use gitignore::{IgnoreReadError, IgnoreScope};
 
@@ -5003,6 +5004,15 @@ impl WalkStream {
             }
             let index = frame.next_entry;
             frame.next_entry += 1;
+            // Most entries of an extension-only query end here, before their
+            // path is assembled.
+            if rejected_by_extension(
+                &self.walker,
+                frame.task.root,
+                &frame.scratch.listing.entries()[index],
+            ) {
+                continue;
+            }
             push_entry_name(
                 &mut frame.scratch.path,
                 frame.scratch.listing.entries()[index].name(),
@@ -5020,6 +5030,7 @@ impl WalkStream {
                     listing: &frame.scratch.listing,
                     glob_bytes_scratch: &mut frame.scratch.glob_bytes,
                     ignore_scratch: &mut self.ignore_scratch,
+                    extension_prefiltered: true,
                 },
             );
             match action {
@@ -5567,6 +5578,15 @@ impl<'walker> WalkState<'walker> {
             // about; anything that outlives that copies it out.
             let index = frame.next_entry;
             frame.next_entry += 1;
+            // Most entries of an extension-only query end here, before their
+            // path is assembled.
+            if rejected_by_extension(
+                self.walker,
+                frame.task.root,
+                &frame.scratch.listing.entries()[index],
+            ) {
+                continue;
+            }
             push_entry_name(
                 &mut frame.scratch.path,
                 frame.scratch.listing.entries()[index].name(),
@@ -5584,6 +5604,7 @@ impl<'walker> WalkState<'walker> {
                     listing: &frame.scratch.listing,
                     glob_bytes_scratch: &mut frame.scratch.glob_bytes,
                     ignore_scratch: &mut self.ignore_scratch,
+                    extension_prefiltered: true,
                 },
             );
             match action {
