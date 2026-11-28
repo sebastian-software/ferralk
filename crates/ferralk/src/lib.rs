@@ -1775,6 +1775,130 @@ struct RootPlan {
     /// one copy of each rather than one per root.
     includes: Vec<Arc<TraversalPattern>>,
     excludes: Vec<Arc<TraversalPattern>>,
+    /// The includes' extension prefilters merged for this root, built when a
+    /// walk starts. See [`FileFilter`].
+    file_filter: FileFilter,
+}
+
+/// What the includes of one root say about a file from its name alone.
+///
+/// Asking each include in turn walked two nested lists per file, and once
+/// names were filtered before their paths that was the largest per-entry
+/// cost left (about 80 instructions per file for `**/*.{ts,tsx}`). The walk
+/// merges every include's literal extensions once, so a file is turned away
+/// by its last byte unless some suffix ends in it, and a candidate is
+/// compared a word at a time.
+#[derive(Debug, Clone, Default)]
+enum FileFilter {
+    /// Not built: ask each include, as before. A walker only reaches a walk
+    /// through [`Walker::prepare_walk`], so this is the state of a builder.
+    #[default]
+    Unprepared,
+    /// Some include accepts a file whatever its extension, or there is none.
+    AcceptAll,
+    /// A file is accepted only if its name ends in one of these.
+    Suffixes(ExtensionSuffixes),
+}
+
+#[derive(Debug, Clone)]
+struct ExtensionSuffixes {
+    suffixes: Vec<ExtensionSuffix>,
+    /// Bit `b` is set when some suffix ends in byte `b`, in both cases for
+    /// a suffix compared without case.
+    last_bytes: [u64; 4],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ExtensionSuffix {
+    /// The period and the extension, as [`ends_with_extension`] compares
+    /// them.
+    bytes: Vec<u8>,
+    case_insensitive: bool,
+    /// For a case-sensitive suffix of at most eight bytes: `bytes` placed at
+    /// the end of a little-endian word, and the mask of those bytes.
+    word: Option<(u64, u64)>,
+}
+
+impl FileFilter {
+    fn for_includes(includes: &[Arc<TraversalPattern>]) -> Self {
+        if includes.is_empty() {
+            return Self::AcceptAll;
+        }
+        // An include that can never match adds nothing; if every one is such
+        // an include, the empty list accepts no file, as the includes do.
+        let mut suffixes = Vec::new();
+        for pattern in includes {
+            if pattern.never_matches {
+                continue;
+            }
+            let Some(extensions) = &pattern.extensions else {
+                return Self::AcceptAll;
+            };
+            for extension in extensions {
+                let mut bytes = Vec::with_capacity(extension.len() + 1);
+                bytes.push(b'.');
+                bytes.extend_from_slice(extension);
+                let word = (bytes.len() <= 8 && !pattern.case_insensitive).then(|| {
+                    let mut padded = [0_u8; 8];
+                    padded[8 - bytes.len()..].copy_from_slice(&bytes);
+                    let mask = u64::MAX << (8 * (8 - bytes.len()));
+                    (u64::from_le_bytes(padded), mask)
+                });
+                suffixes.push(ExtensionSuffix {
+                    bytes,
+                    case_insensitive: pattern.case_insensitive,
+                    word,
+                });
+            }
+        }
+        suffixes.sort_unstable();
+        suffixes.dedup();
+        let mut last_bytes = [0_u64; 4];
+        for suffix in &suffixes {
+            let last = *suffix.bytes.last().expect("a suffix holds its period");
+            let mut mark = |byte: u8| last_bytes[usize::from(byte >> 6)] |= 1 << (byte & 63);
+            mark(last);
+            if suffix.case_insensitive {
+                mark(last.to_ascii_lowercase());
+                mark(last.to_ascii_uppercase());
+            }
+        }
+        Self::Suffixes(ExtensionSuffixes {
+            suffixes,
+            last_bytes,
+        })
+    }
+}
+
+impl ExtensionSuffixes {
+    /// The same answer as asking every include's `matches_extension`.
+    fn accepts(&self, name: &[u8]) -> bool {
+        let Some(&last) = name.last() else {
+            return false;
+        };
+        if self.last_bytes[usize::from(last >> 6)] & (1 << (last & 63)) == 0 {
+            return false;
+        }
+        // The name's last eight bytes as one word, when it has eight: a
+        // suffix of up to eight bytes is then one masked comparison.
+        let tail_word = name.last_chunk::<8>().map(|tail| u64::from_le_bytes(*tail));
+        self.suffixes.iter().any(|suffix| {
+            if let (Some(tail), Some((word, mask))) = (tail_word, suffix.word) {
+                return tail & mask == word;
+            }
+            let Some(start) = name.len().checked_sub(suffix.bytes.len()) else {
+                return false;
+            };
+            let tail = &name[start..];
+            if suffix.case_insensitive {
+                tail.eq_ignore_ascii_case(&suffix.bytes)
+            } else {
+                tail.iter()
+                    .zip(&suffix.bytes)
+                    .all(|(actual, expected)| actual == expected)
+            }
+        })
+    }
 }
 
 /// Builder for a filesystem walk: its roots, include and exclude patterns,
@@ -1836,6 +1960,7 @@ impl RootPlan {
             path,
             includes: Vec::new(),
             excludes: Vec::new(),
+            file_filter: FileFilter::Unprepared,
         }
     }
 }
@@ -2724,7 +2849,7 @@ impl Walker {
         backend: &B,
         visitor: EntryVisitor<'_>,
     ) -> Result<WalkResult, WalkError> {
-        self.resolve_default_threads();
+        self.prepare_walk();
         if self.is_cancelled() {
             return Ok(WalkResult {
                 entries: Vec::new(),
@@ -2776,6 +2901,7 @@ impl Walker {
     /// Nothing starts until the first call to `next`: creating a stream does
     /// not open directories, discover Git repositories, or read ignore files.
     pub fn stream(mut self) -> WalkStream {
+        self.prepare_walk();
         self.reset_filesystems();
         WalkStream {
             pending: Vec::new(),
@@ -2860,16 +2986,20 @@ impl Walker {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn stream_parallel(mut self) -> ParallelWalkStream {
-        self.resolve_default_threads();
+        self.prepare_walk();
         self.reset_filesystems();
         ParallelWalkStream::new(self)
     }
 
-    /// Replaces the "default budget" marker with the host's default, once per
-    /// walk and only for a walker that was given no budget.
-    fn resolve_default_threads(&mut self) {
+    /// Settles what a walk derives from the builder once instead of per
+    /// entry: the default worker budget, for a walker that was given none,
+    /// and each root's merged extension prefilter.
+    fn prepare_walk(&mut self) {
         if self.threads == 0 {
             self.threads = thread_budget::default_threads();
+        }
+        for root in &mut self.roots {
+            root.file_filter = FileFilter::for_includes(&root.includes);
         }
     }
 
@@ -2899,7 +3029,13 @@ impl Walker {
     }
 
     fn may_include_file(&self, root: usize, relative: &[u8]) -> bool {
-        let includes = &self.roots[root].includes;
+        let plan = &self.roots[root];
+        match &plan.file_filter {
+            FileFilter::AcceptAll => return true,
+            FileFilter::Suffixes(suffixes) => return suffixes.accepts(relative),
+            FileFilter::Unprepared => {}
+        }
+        let includes = &plan.includes;
         includes.is_empty()
             || includes
                 .iter()
@@ -5735,6 +5871,71 @@ mod tests {
         },
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    /// The merged extension filter a walk builds must give every name the
+    /// answer the includes give one by one.
+    #[test]
+    fn merged_extension_filter_agrees_with_each_include() {
+        let include_sets: &[&[&str]] = &[
+            &["**/*.{ts,tsx}"],
+            &["**/*.rs", "src/**/*.toml"],
+            &["**/*.tar.gz", "**/*.gz"],
+            &["**/*.longextension"],
+            &["**/*.rs", "src/**"],
+            &["**/*.{c,h}", "**/*.S"],
+        ];
+        let names: &[&[u8]] = &[
+            b"",
+            b"ts",
+            b".ts",
+            b"a.ts",
+            b"a.TS",
+            b"a.tsx",
+            b"view-1.tsx",
+            b"x.d.ts",
+            b"chunk-12.js",
+            b"Cargo.toml",
+            b"lib.rs",
+            b"lib.RS",
+            b"a.tar.gz",
+            b"gz",
+            b".gz",
+            b"file.longextension",
+            b"a.longextensio",
+            b"main.c",
+            b"main.C",
+            b"entry.S",
+            b"x.s",
+            b"README",
+            b"dir/a.ts",
+            b"dir.ts/README",
+        ];
+        for includes in include_sets {
+            for case_insensitive in [false, true] {
+                let mut walker = Walker::new(".");
+                for include in *includes {
+                    walker = walker.include(include).expect("valid include");
+                }
+                let walker = walker
+                    .case_insensitive(case_insensitive)
+                    .expect("valid recompilation");
+                let mut prepared = walker.clone();
+                prepared.prepare_walk();
+                assert!(
+                    !matches!(prepared.roots[0].file_filter, super::FileFilter::Unprepared),
+                    "a walk always merges the filter"
+                );
+                for name in names {
+                    assert_eq!(
+                        prepared.may_include_file(0, name),
+                        walker.may_include_file(0, name),
+                        "{includes:?}, case_insensitive {case_insensitive}, {:?}",
+                        String::from_utf8_lossy(name)
+                    );
+                }
+            }
+        }
+    }
 
     use super::{
         CancellationToken, DirectoryFrame, DirectoryScratch, ErrorPolicy, Pattern, PatternOptions,
