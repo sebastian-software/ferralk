@@ -161,6 +161,18 @@ impl Coordinator {
         self.announce_one();
     }
 
+    /// Makes `count` tasks available to workers in one accounting and wakeup
+    /// step instead of one pair of cross-core RMWs per task.
+    pub(crate) fn schedule_batch(&self, count: usize, publish: impl FnOnce()) {
+        debug_assert!(count > 0);
+        self.pending.fetch_add(count, Ordering::AcqRel);
+        publish();
+        if self.lone.load(Ordering::Acquire) {
+            return;
+        }
+        self.announce_many(count);
+    }
+
     /// Announces that helpers may exist. The caller invokes this before
     /// spawning the first helper, so a producer that still sees `lone` cannot
     /// strand work behind a parked worker.
@@ -197,15 +209,26 @@ impl Coordinator {
     /// sees this epoch change leaves the mutex and retries its queue probes,
     /// so no potentially expensive steal scan runs while `wake_lock` is held.
     fn announce_one(&self) {
+        self.announce_many(1);
+    }
+
+    /// Publishes an observation point before waking parked waiters for `count`
+    /// newly published tasks.
+    fn announce_many(&self, count: usize) {
         let previous = self.wake_state.fetch_add(WAKE_EPOCH_STEP, Ordering::SeqCst);
         // The same RMW publishes a new epoch and observes the sleeper count.
         // A racing waiter either registered in `previous`, or its registration
         // observes this new epoch and it does not enter the condvar.
-        if previous & SLEEPER_MASK == 0 {
+        let sleepers = previous & SLEEPER_MASK;
+        if sleepers == 0 {
             return;
         }
         let guard = lock(&self.wake_lock);
-        self.wake.notify_one();
+        if count > 1 && sleepers > 1 {
+            self.wake.notify_all();
+        } else {
+            self.wake.notify_one();
+        }
         drop(guard);
     }
 
@@ -722,5 +745,55 @@ mod loom_models {
             "concurrent_growth_stays_within_the_thread_budget",
             &EXECUTIONS,
         );
+    }
+
+    /// A batched schedule publishing multiple tasks must wake a parked worker
+    /// without losing a wakeup or stranding tasks.
+    #[test]
+    fn batched_schedule_reaches_parking_workers() {
+        static EXECUTIONS: AtomicUsize = AtomicUsize::new(0);
+        loom::model(|| {
+            EXECUTIONS.fetch_add(1, Ordering::Relaxed);
+            let coordinator = Arc::new(Coordinator::new());
+            let queue = Arc::new(Mutex::new(VecDeque::new()));
+            coordinator.widen();
+            coordinator.begin_task();
+
+            let producer_coordinator = Arc::clone(&coordinator);
+            let producer_queue = Arc::clone(&queue);
+            let producer = thread::spawn(move || {
+                let _root = producer_coordinator.claim_task();
+                producer_coordinator.schedule_batch(2, || {
+                    push(&producer_queue, 11);
+                    push(&producer_queue, 12);
+                });
+            });
+
+            let consumer_coordinator = Arc::clone(&coordinator);
+            let consumer_queue = Arc::clone(&queue);
+            let consumer = thread::spawn(move || {
+                let first = consumer_coordinator.wait_for_task(|| false, || pop(&consumer_queue));
+                assert_eq!(first, Some(11), "first batched task must reach the worker");
+                drop(consumer_coordinator.claim_task());
+                let second = consumer_coordinator.wait_for_task(|| false, || pop(&consumer_queue));
+                assert_eq!(
+                    second,
+                    Some(12),
+                    "second batched task must reach the worker"
+                );
+                drop(consumer_coordinator.claim_task());
+                assert_eq!(
+                    consumer_coordinator.wait_for_task(|| false, || pop(&consumer_queue)),
+                    None,
+                    "a drained walk must let its workers finish"
+                );
+            });
+
+            producer.join().expect("producer joins");
+            consumer.join().expect("consumer joins");
+            assert_eq!(coordinator.pending(), 0);
+            assert_eq!(coordinator.sleepers(), 0);
+        });
+        report("batched_schedule_reaches_parking_workers", &EXECUTIONS);
     }
 }

@@ -33,7 +33,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use super::{DirectoryIdentity, Listing, defer_entry_stat_error};
 
-const BUFFER_SIZE: usize = 32 * 1024;
+const BUFFER_SIZE: usize = 64 * 1024;
 const RECORD_LENGTH_OFFSET: usize = 16;
 const TYPE_OFFSET: usize = 18;
 const NAME_OFFSET: usize = 19;
@@ -133,6 +133,13 @@ fn retained_directory_limit() -> usize {
     }
 }
 
+/// Whether directory opens should pass `O_NOATIME` to avoid inode atime checks
+/// and writeback during `getdents64`. `O_NOATIME` fails with `EPERM` on
+/// directories not owned by the caller without `CAP_FOWNER`; the first `EPERM`
+/// clears this latch and retries once without the flag. Reset at the start of
+/// each walk via [`refresh_retained_directory_limit`].
+static NOATIME_OK: AtomicBool = AtomicBool::new(true);
+
 /// Re-derives the retention ceiling from the `RLIMIT_NOFILE` in force now.
 ///
 /// Every walk start calls this. A process that lowers its descriptor limit
@@ -141,6 +148,7 @@ fn retained_directory_limit() -> usize {
 /// no longer applies turns scheduled opens into `EMFILE` errors instead of
 /// full-path fallbacks.
 pub(super) fn refresh_retained_directory_limit() -> usize {
+    NOATIME_OK.store(true, Ordering::Relaxed);
     let limit = measure_retained_directory_limit();
     RETAINED_DIRECTORY_LIMIT.store(limit, Ordering::Relaxed);
     limit
@@ -307,13 +315,25 @@ pub(super) fn read_directory(
 /// kernel's flag handling) instead of escaping through that link. User-supplied
 /// symlink roots retain portable semantics.
 fn open_directory(path: &Path, refuse_final_symlink: bool) -> io::Result<File> {
-    let flags = libc::O_DIRECTORY
+    let base_flags = libc::O_DIRECTORY
         | if refuse_final_symlink {
             libc::O_NOFOLLOW
         } else {
             0
         };
-    OpenOptions::new().read(true).custom_flags(flags).open(path)
+    let try_noatime = NOATIME_OK.load(Ordering::Relaxed);
+    let flags = base_flags | if try_noatime { libc::O_NOATIME } else { 0 };
+    match OpenOptions::new().read(true).custom_flags(flags).open(path) {
+        Ok(file) => Ok(file),
+        Err(error) if try_noatime && error.raw_os_error() == Some(libc::EPERM) => {
+            NOATIME_OK.store(false, Ordering::Relaxed);
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(base_flags)
+                .open(path)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn file_identity(directory: &File) -> io::Result<DirectoryIdentity> {
@@ -396,11 +416,18 @@ fn open_scheduled_directory(
     if name.len() > NAME_MAX {
         return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
     }
-    let mut name_buffer = [0_u8; NAME_MAX + 1];
-    name_buffer[..name.len()].copy_from_slice(name);
-    let name = CStr::from_bytes_with_nul(&name_buffer[..=name.len()])
+    let mut name_buffer = [std::mem::MaybeUninit::<u8>::uninit(); NAME_MAX + 1];
+    // SAFETY: `name.len() <= NAME_MAX`, `name_buffer` has `NAME_MAX + 1`
+    // bytes, and the local stack buffer cannot overlap `name`.
+    let name_bytes = unsafe {
+        let dst = name_buffer.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(name.as_ptr(), dst, name.len());
+        dst.add(name.len()).write(0);
+        std::slice::from_raw_parts(dst, name.len() + 1)
+    };
+    let name = CStr::from_bytes_with_nul(name_bytes)
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let flags = libc::O_RDONLY
+    let base_flags = libc::O_RDONLY
         | libc::O_CLOEXEC
         | libc::O_DIRECTORY
         | if refuse_final_symlink {
@@ -408,12 +435,26 @@ fn open_scheduled_directory(
         } else {
             0
         };
+    let try_noatime = NOATIME_OK.load(Ordering::Relaxed);
+    let flags = base_flags | if try_noatime { libc::O_NOATIME } else { 0 };
     // SAFETY: the parent capability keeps a live directory descriptor for the
     // duration of the call; `name` is NUL-terminated and has no interior NUL.
     // No creation flag is present, so `openat` takes no mode argument.
-    let descriptor = unsafe { libc::openat(relative.parent.0.as_raw_fd(), name.as_ptr(), flags) };
+    let mut descriptor =
+        unsafe { libc::openat(relative.parent.0.as_raw_fd(), name.as_ptr(), flags) };
     if descriptor < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        if try_noatime && error.raw_os_error() == Some(libc::EPERM) {
+            NOATIME_OK.store(false, Ordering::Relaxed);
+            // SAFETY: same preconditions as the first `openat`, with `O_NOATIME` cleared.
+            descriptor =
+                unsafe { libc::openat(relative.parent.0.as_raw_fd(), name.as_ptr(), base_flags) };
+            if descriptor < 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            return Err(error);
+        }
     }
     // SAFETY: a non-negative `openat` result is a new owned descriptor. This
     // `File` is its sole owner and closes it exactly once.
@@ -437,7 +478,12 @@ fn read_open_directory_with_portable_fallback(
     let directory = open_scheduled_directory(path, relative, refuse_final_symlink)?;
     match native(&directory, path, buffer, listing) {
         Ok(()) => {
-            listing.native_directory = RetainedDirectory::retain(directory).ok();
+            // Leaf directories have no subdirectories to open relative to this
+            // descriptor. Closing the fd immediately avoids a global atomic
+            // permit CAS, an `Arc` allocation, and a deferred close.
+            if listing.has_directories() {
+                listing.native_directory = RetainedDirectory::retain(directory).ok();
+            }
             Ok(false)
         }
         Err(NativeDirectoryReadError::CapabilityUnavailable) => {
@@ -1702,7 +1748,7 @@ mod tests {
         if walker.options.sort {
             state
                 .entries
-                .sort_by(|left, right| left.path.cmp(&right.path));
+                .sort_by(|left, right| left.path().cmp(right.path()));
         }
         (state.entries, state.errors)
     }
@@ -1888,5 +1934,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn leaf_directory_does_not_retain_descriptor_while_parent_does() {
+        let root = fixture_root("leaf-retention");
+        let leaf = root.join("leaf");
+        fs::create_dir_all(&leaf).expect("create leaf");
+        fs::write(leaf.join("file.c"), b"fixture").expect("write leaf file");
+
+        let mut leaf_listing = Listing::default();
+        read_directory(&leaf, None, false, &mut leaf_listing).expect("read leaf");
+        assert!(
+            leaf_listing.native_directory.is_none(),
+            "a leaf directory with no subdirectories must not retain a descriptor"
+        );
+
+        let mut parent_listing = Listing::default();
+        read_directory(&root, None, false, &mut parent_listing).expect("read parent");
+        assert!(
+            parent_listing.native_directory.is_some(),
+            "a directory with subdirectories retains its descriptor for openat"
+        );
+
+        fs::remove_dir_all(root).expect("remove leaf-retention fixture");
     }
 }

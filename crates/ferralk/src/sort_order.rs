@@ -42,7 +42,7 @@ pub(crate) fn sort_entries(walker: &Walker, entries: &mut [WalkEntry]) {
             compare_below_root(left.path_bytes(), right.path_bytes(), start)
         }),
         None if cfg!(unix) => entries.sort_by(compare_multi_root_unix),
-        None => entries.sort_by(|left, right| left.path.cmp(&right.path)),
+        None => entries.sort_by(|left, right| left.path().cmp(right.path())),
     }
 }
 
@@ -53,14 +53,14 @@ pub(crate) fn sort_entries(walker: &Walker, entries: &mut [WalkEntry]) {
 /// that offset agrees with `Path::cmp` without re-parsing path components.
 /// Cross-root pairs fall back to `Path::cmp`.
 fn compare_multi_root_unix(left: &WalkEntry, right: &WalkEntry) -> Ordering {
-    if Arc::ptr_eq(&left.root, &right.root) {
+    if Arc::ptr_eq(left.shared_root(), right.shared_root()) {
         compare_below_root(
             left.path_bytes(),
             right.path_bytes(),
-            left.root.relative_start,
+            left.shared_root().relative_start,
         )
     } else {
-        left.path.cmp(&right.path)
+        left.path().cmp(right.path())
     }
 }
 
@@ -411,14 +411,14 @@ mod tests {
         let mut entries = Vec::new();
         for (root_index, &root_bytes) in root_specs.iter().enumerate() {
             for _ in 0..16 {
-                entries.push(WalkEntry {
-                    path: walked_path(&mut random, root_bytes),
-                    root: Arc::clone(&shared_roots[root_index]),
-                    is_dir: false,
-                    is_symlink: false,
-                    depth: 1,
-                    metadata: None,
-                });
+                entries.push(WalkEntry::from_owned(
+                    walked_path(&mut random, root_bytes),
+                    Arc::clone(&shared_roots[root_index]),
+                    false,
+                    false,
+                    1,
+                    None,
+                ));
             }
         }
 
@@ -428,17 +428,17 @@ mod tests {
         let mut saw_cross_root = false;
         for left in &entries {
             for right in &entries {
-                if Arc::ptr_eq(&left.root, &right.root) {
+                if Arc::ptr_eq(left.shared_root(), right.shared_root()) {
                     saw_same_root = true;
                 } else {
                     saw_cross_root = true;
                 }
                 assert_eq!(
                     compare_multi_root_unix(left, right),
-                    left.path.cmp(&right.path),
+                    left.path().cmp(right.path()),
                     "multi-root mismatch: {:?} vs {:?}",
-                    left.path,
-                    right.path
+                    left.path(),
+                    right.path()
                 );
             }
         }
@@ -448,10 +448,13 @@ mod tests {
         // `Path::cmp` order.
         let mut walker = Walker::new("a");
         walker = walker.add_root("a-b").expect("add root");
-        let mut expected: Vec<PathBuf> = entries.iter().map(|entry| entry.path.clone()).collect();
+        let mut expected: Vec<PathBuf> = entries
+            .iter()
+            .map(|entry| entry.path().to_path_buf())
+            .collect();
         expected.sort();
         sort_entries(&walker, &mut entries);
-        let actual: Vec<PathBuf> = entries.into_iter().map(|entry| entry.path).collect();
+        let actual: Vec<PathBuf> = entries.into_iter().map(WalkEntry::into_path).collect();
         assert_eq!(actual, expected);
     }
 }

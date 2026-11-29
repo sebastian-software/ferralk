@@ -522,8 +522,9 @@ fn dropping_a_stream_mid_listing_releases_its_suspended_native_directory() {
 
 /// Below the release threshold a suspended frame keeps its descriptor, so a
 /// resumed frame costs no full-path open and no identity check. The root and
-/// its eight levels are nine descriptors, one per ancestor of the deepest
-/// file, and nothing is denied or reopened.
+/// its seven non-leaf levels are eight descriptors (the leaf directory has no
+/// subdirectories to open relative to it, so it closes immediately), and
+/// nothing is denied or reopened.
 #[test]
 fn serial_frames_keep_their_descriptors_while_the_budget_has_room() {
     let fixture = Fixture::new("serial-retained-fd-pinned");
@@ -549,8 +550,8 @@ fn serial_frames_keep_their_descriptors_while_the_budget_has_room() {
     );
     assert_eq!(stats.current, 0, "the completed walk releases every permit");
     assert_eq!(
-        stats.high_water, 9,
-        "one pinned descriptor per ancestor below the threshold: {stats:?}"
+        stats.high_water, 8,
+        "one pinned descriptor per non-leaf ancestor below the threshold: {stats:?}"
     );
     assert_eq!(stats.denied, 0);
 }

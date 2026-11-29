@@ -18,14 +18,14 @@ use std::collections::HashSet;
 use crossbeam_deque::{Steal, Stealer, Worker};
 
 use super::{
-    AncestorChain, CANCELLATION_STRIDE, DirectoryBackend, DirectoryEntryCheck, EntryVisitor,
-    ErrorPolicy, Listing, Verdict, WalkEntry, WalkError, WalkOperation, WalkResult, Walker,
-    check_directory_entry,
+    AncestorChain, CANCELLATION_STRIDE, DirectoryBackend, DirectoryEntryCheck, EntryCollector,
+    EntryVisitor, ErrorPolicy, Listing, Verdict, WalkEntry, WalkError, WalkOperation, WalkResult,
+    Walker, check_directory_entry,
     classify::{
         DirectoryTask, EmittedEntry, EntryAction, RootTask, TraversalContext, classify_entry,
         rejected_by_extension,
     },
-    own_path,
+    directory_has_hidden_component, own_path,
     parallel_stream::{StreamControl, StreamMessage, StreamSink},
     push_entry_name, reset_to_directory,
     scheduler::{CacheLine, Coordinator, Scheduler, WorkerSlot},
@@ -34,7 +34,7 @@ use super::{
 pub(super) fn collect<B: DirectoryBackend + Sync>(
     walker: Walker,
     backend: &B,
-    visitor: EntryVisitor<'_>,
+    visitor: Option<EntryVisitor<'_>>,
 ) -> Result<WalkResult, WalkError> {
     let walker = Arc::new(walker);
     let shared = Arc::new(Shared::new(Arc::clone(&walker), backend, visitor));
@@ -60,7 +60,7 @@ pub(super) fn stream<B: DirectoryBackend + Sync + 'static>(
 ) -> Result<(), WalkError> {
     let walker = Arc::new(walker);
     let control = sink.control();
-    let mut shared = Shared::new(Arc::clone(&walker), backend, &super::keep_every_entry);
+    let mut shared = Shared::new(Arc::clone(&walker), backend, None);
     shared.sink = Some(sink);
     let shared = Arc::new(shared);
     attach_stop(&shared, &control);
@@ -127,7 +127,8 @@ fn run<B: DirectoryBackend + Sync>(
 
     if shared.should_stop() {
         drop(caller_slot);
-        return finish(shared, std::mem::take(&mut caller.entries));
+        let entries = caller.take_entries(&shared);
+        return finish(shared, entries);
     }
 
     // A walk that never crosses the floor never builds any of what follows.
@@ -149,7 +150,8 @@ fn run<B: DirectoryBackend + Sync>(
         catch_worker_panic(&shared, || drain_alone(&shared, &mut caller)).unwrap_or(false);
     if !widened {
         drop(caller_slot);
-        return finish(shared, std::mem::take(&mut caller.entries));
+        let entries = caller.take_entries(&shared);
+        return finish(shared, entries);
     }
     shared.coordinator.widen();
 
@@ -180,13 +182,32 @@ fn run<B: DirectoryBackend + Sync>(
         };
         let _ = pool.grow();
         run_worker_catching_panics(pool, &mut caller);
-        std::mem::take(&mut caller.entries)
+        caller.take_entries(&shared)
     });
+    // Release `caller`'s traversal scratch (listing, pending_dirs, work deque)
+    // and any unused helper slots before merging shards, matching the helpers
+    // whose scratch already dropped when their threads exited.
+    drop(stealers);
+    drop(idle);
+    drop(caller);
     // The scope joined every helper, so the shards are complete. Panics are
     // captured inside each worker and cannot bypass the shared cancellation
     // state, so no join here can observe one.
-    for shard in lock(&shards).drain(..) {
-        entries.extend(shard);
+    let mut collected_shards = std::mem::take(&mut *lock(&shards));
+    if !collected_shards.is_empty() {
+        if let Some((largest, _)) = collected_shards
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, shard)| shard.len())
+            && collected_shards[largest].len() > entries.len()
+        {
+            std::mem::swap(&mut entries, &mut collected_shards[largest]);
+        }
+        let additional: usize = collected_shards.iter().map(Vec::len).sum();
+        entries.reserve_exact(additional);
+        for shard in collected_shards {
+            entries.extend(shard);
+        }
     }
     drop(caller_slot);
     finish(shared, entries)
@@ -302,6 +323,15 @@ const HELPER_LISTING_FLOOR: usize = 1024;
 /// thousand tasks.
 const LISTING_BATCH_SIZE: usize = 1024;
 
+/// Maximum subdirectories buffered locally before flushing into the worker's
+/// deque in one batched schedule.
+///
+/// Ordinary directories have far fewer subdirectories than this and flush once
+/// at the end of the listing. Bounding the staging vector keeps a pathological
+/// wide directory of thousands of subdirectories from doubling the peak queue
+/// memory alongside the work-stealing deque.
+const PENDING_DIRS_BATCH_LIMIT: usize = 64;
+
 /// Kept entries a streaming worker buffers before it hands them to the
 /// consumer in one channel message.
 ///
@@ -392,7 +422,10 @@ impl<'scope, 'env> HelperPool<'scope, 'env> {
                     .spawned_workers
                     .fetch_max(scratch.index + 1, Ordering::Release);
                 run_worker_catching_panics(self, &mut scratch);
-                lock(self.shards).push(std::mem::take(&mut scratch.entries));
+                let shard = scratch.take_entries(self.shared);
+                if !shard.is_empty() {
+                    lock(self.shards).push(shard);
+                }
             });
         match spawn {
             // The scope joins the helper, so the handle is not needed here.
@@ -436,8 +469,9 @@ enum EmitOutcome {
 struct Shared<'backend> {
     walker: Arc<Walker>,
     /// The caller's per-entry filter, run on whichever worker produced the
-    /// entry. Shared rather than cloned, which is why it is `Sync`.
-    visitor: EntryVisitor<'backend>,
+    /// entry. `None` for plain `collect()` and `stream_parallel()`, which keep
+    /// every entry without calling through a trait object.
+    visitor: Option<EntryVisitor<'backend>>,
     /// Set by a [`Verdict::Stop`]. Kept apart from `cancellation` so a stop
     /// never reaches into a token the caller owns and may reuse.
     stopped: AtomicBool,
@@ -480,7 +514,7 @@ impl<'backend> Shared<'backend> {
     fn new(
         walker: Arc<Walker>,
         backend: &'backend (dyn DirectoryBackend + Sync),
-        visitor: EntryVisitor<'backend>,
+        visitor: Option<EntryVisitor<'backend>>,
     ) -> Self {
         let cancellation = walker.cancellation.clone();
         Self {
@@ -501,8 +535,16 @@ impl<'backend> Shared<'backend> {
         }
     }
 
-    fn schedule(&self, worker: &Worker<ParallelTask>, task: ParallelTask) {
-        self.coordinator.schedule(|| worker.push(task));
+    fn schedule_batch(&self, worker: &Worker<ParallelTask>, pending_dirs: &mut Vec<ParallelTask>) {
+        let count = pending_dirs.len();
+        if count == 0 {
+            return;
+        }
+        self.coordinator.schedule_batch(count, || {
+            for task in pending_dirs.drain(..) {
+                worker.push(task);
+            }
+        });
     }
 
     fn schedule_shared(&self, task: ParallelTask) {
@@ -544,28 +586,45 @@ impl<'backend> Shared<'backend> {
     /// so pruning is a decision about one task and never reaches the
     /// scheduler's accounting.
     fn emit(&self, worker: &mut WorkerScratch, emitted: EmittedEntry) -> EmitOutcome {
+        if self.visitor.is_none() && self.sink.is_none() {
+            worker
+                .collector
+                .push_emitted(&self.walker, &worker.path, emitted);
+            return EmitOutcome::Descend;
+        }
         let WorkerScratch {
             entries,
             path,
             spare,
             ..
         } = worker;
-        let entry = emitted.with_path(own_path(spare, path));
-        match (self.visitor)(&entry) {
+        let root = Arc::clone(&self.walker.roots[emitted.root].shared);
+        let entry = emitted.with_path(own_path(spare, path), root);
+        let Some(visitor) = self.visitor else {
+            entries.push(entry);
+            return EmitOutcome::Descend;
+        };
+        match visitor(&entry) {
             Verdict::Keep => {
                 entries.push(entry);
                 EmitOutcome::Descend
             }
             Verdict::Skip => {
-                *spare = entry.path;
+                if let Some(owned) = entry.take_owned_path() {
+                    *spare = owned;
+                }
                 EmitOutcome::Descend
             }
             Verdict::Prune => {
-                *spare = entry.path;
+                if let Some(owned) = entry.take_owned_path() {
+                    *spare = owned;
+                }
                 EmitOutcome::Prune
             }
             Verdict::Stop => {
-                *spare = entry.path;
+                if let Some(owned) = entry.take_owned_path() {
+                    *spare = owned;
+                }
                 self.stop();
                 EmitOutcome::Stop
             }
@@ -687,6 +746,12 @@ struct WorkerScratch {
     index: usize,
     queue: Worker<ParallelTask>,
     entries: Vec<WalkEntry>,
+    /// Per-worker chunked collector used by `collect()` (no visitor, no sink).
+    collector: EntryCollector,
+    /// Subdirectories discovered in the current directory, flushed in one
+    /// batched schedule at the end of the listing (with the last child handed
+    /// off directly to the worker's next loop iteration when widened).
+    pending_dirs: Vec<ParallelTask>,
     /// The directory this worker is reading. It takes tasks off a queue rather
     /// than descending by recursion, so one directory is open at a time and
     /// one set of buffers is enough.
@@ -773,11 +838,21 @@ impl WorkerScratch {
             // helper floor already keeps the absolute cost close to one ms.
             queue: Worker::new_lifo(),
             entries: Vec::new(),
+            collector: EntryCollector::default(),
+            pending_dirs: Vec::new(),
             listing: Listing::default(),
             path: PathBuf::new(),
             glob_bytes: Vec::new(),
             ignore_scratch: super::gitignore::IgnoreScratch::default(),
             spare: PathBuf::new(),
+        }
+    }
+
+    fn take_entries(&mut self, shared: &Shared) -> Vec<WalkEntry> {
+        if shared.visitor.is_none() && shared.sink.is_none() {
+            self.collector.materialize(&shared.walker)
+        } else {
+            std::mem::take(&mut self.entries)
         }
     }
 
@@ -840,16 +915,23 @@ fn drain_alone(shared: &Shared, caller: &mut WorkerScratch) -> bool {
 
 fn run_worker(pool: HelperPool<'_, '_>, worker: &mut WorkerScratch) {
     let shared = pool.shared;
-    while let Some(directory) = next_task(shared, worker, pool.stealers) {
+    while let Some(mut directory) = next_task(shared, worker, pool.stealers) {
         let _task = shared.coordinator.claim_task();
-        if !shared.should_stop() {
-            process_directory(shared, worker, directory, Some(pool));
+        loop {
+            if shared.should_stop() {
+                break;
+            }
+            let next_local = process_directory(shared, worker, directory, Some(pool));
             // The directory may have opened the tree up, so re-check whether
             // the walk can use more of the configured thread budget.
             let _ = pool.grow();
+            #[cfg(test)]
+            join_worker_rendezvous(shared);
+            match next_local {
+                Some(next) => directory = next,
+                None => break,
+            }
         }
-        #[cfg(test)]
-        join_worker_rendezvous(shared);
     }
 }
 
@@ -861,6 +943,14 @@ fn next_task(
     worker: &WorkerScratch,
     stealers: &[Stealer<ParallelTask>],
 ) -> Option<ParallelTask> {
+    if shared.should_stop() {
+        return None;
+    }
+    // Fast path: popping from the worker's own LIFO deque avoids reading the
+    // contended `wake_state` cache line with a `SeqCst` load on every task.
+    if let Some(task) = worker.queue.pop() {
+        return Some(task);
+    }
     shared.coordinator.wait_for_task(
         || shared.should_stop(),
         || try_take(shared, worker, stealers),
@@ -920,16 +1010,24 @@ fn try_take(
 /// Walks one task and, for a streaming walk, hands what it kept to the
 /// consumer: a directory's entries reach the consumer when the directory is
 /// done, however few of them there are.
+///
+/// When called from a widened worker (`pool.is_some()`), returns at most one
+/// discovered child directory for direct local handoff under the caller's
+/// active `TaskGuard`, avoiding a queue push, a queue pop, and two atomic RMWs
+/// on `pending` and `wake_state`.
 fn process_directory(
     shared: &Shared,
     worker: &mut WorkerScratch,
     task: ParallelTask,
     pool: Option<HelperPool<'_, '_>>,
-) {
-    walk_directory(shared, worker, task, pool);
-    if let Some(sink) = &shared.sink {
-        let _ = shared.flush_stream(sink, worker);
+) -> Option<ParallelTask> {
+    let next_local = walk_directory(shared, worker, task, pool);
+    if let Some(sink) = &shared.sink
+        && !shared.flush_stream(sink, worker)
+    {
+        return None;
     }
+    next_local
 }
 
 struct PreparedListing {
@@ -1031,12 +1129,31 @@ fn prepare_directory(
     })
 }
 
+fn flush_pending_dirs(
+    shared: &Shared,
+    worker: &mut WorkerScratch,
+    allow_direct_handoff: bool,
+) -> Option<ParallelTask> {
+    if shared.should_stop() {
+        worker.pending_dirs.clear();
+        return None;
+    }
+    let next_local = if allow_direct_handoff {
+        worker.pending_dirs.pop()
+    } else {
+        None
+    };
+    shared.schedule_batch(&worker.queue, &mut worker.pending_dirs);
+    next_local
+}
+
 fn walk_directory(
     shared: &Shared,
     worker: &mut WorkerScratch,
     task: ParallelTask,
     pool: Option<HelperPool<'_, '_>>,
-) {
+) -> Option<ParallelTask> {
+    worker.pending_dirs.clear();
     let PreparedListing {
         path,
         depth,
@@ -1065,64 +1182,61 @@ fn walk_directory(
                 start_index: next_entry,
             }
         }
-        ParallelTask::Directory(task) => {
-            let Some(prepared) = prepare_directory(shared, worker, task, Vec::new()) else {
-                return;
-            };
-            prepared
-        }
+        ParallelTask::Directory(task) => prepare_directory(shared, worker, task, Vec::new())?,
         ParallelTask::RootWithIgnoreErrors(root_task) => {
             let RootTask {
                 task,
                 ignore_errors,
             } = *root_task;
-            let Some(prepared) = prepare_directory(shared, worker, task, ignore_errors) else {
-                return;
-            };
-            prepared
+            prepare_directory(shared, worker, task, ignore_errors)?
         }
     };
     worker.path.clear();
     worker.path.push(&path);
-    let end_index = (start_index + LISTING_BATCH_SIZE).min(worker.listing.entries().len());
+    let dir_has_hidden =
+        directory_has_hidden_component(&shared.walker, root, &path, &worker.listing);
+    let end_index = (start_index + LISTING_BATCH_SIZE).min(worker.listing.len());
     for index in start_index..end_index {
         // Once per directory above, and then every [`CANCELLATION_STRIDE`]
         // entries so a listing of a hundred thousand names still stops
         // promptly.
         if index.is_multiple_of(CANCELLATION_STRIDE) {
             if shared.should_stop() {
-                return;
+                worker.pending_dirs.clear();
+                return None;
             }
-            if let Some(pool) = pool
-                && !pool.grow()
-            {
-                return;
+            if let Some(pool) = pool {
+                if !shared.helpers_capped.load(Ordering::Relaxed) && !worker.pending_dirs.is_empty()
+                {
+                    shared.schedule_batch(&worker.queue, &mut worker.pending_dirs);
+                }
+                if !pool.grow() {
+                    worker.pending_dirs.clear();
+                    return None;
+                }
             }
             if let Some(sink) = &shared.sink
                 && worker.entries.len() >= STREAM_BATCH_SIZE
                 && !shared.flush_stream(sink, worker)
             {
-                return;
+                worker.pending_dirs.clear();
+                return None;
             }
         }
+        let entry = worker.listing.entry(index);
         // Most entries of an extension-only query end here, before their
         // path is assembled.
-        if rejected_by_extension(
-            &shared.walker,
-            root,
-            &worker.listing,
-            &worker.listing.entries()[index],
-        ) {
+        if rejected_by_extension(&shared.walker, root, &worker.listing, entry) {
             continue;
         }
         // The entry's path exists only for as long as it is being decided
         // about; anything that outlives that copies it out.
-        push_entry_name(&mut worker.path, worker.listing.entries()[index].name());
+        push_entry_name(&mut worker.path, entry.name());
         let action = classify_entry(
             &shared.walker,
             shared.backend,
             &worker.path,
-            &worker.listing.entries()[index],
+            entry,
             &ignores,
             depth,
             TraversalContext {
@@ -1132,18 +1246,25 @@ fn walk_directory(
                 glob_bytes_scratch: &mut worker.glob_bytes,
                 ignore_scratch: &mut worker.ignore_scratch,
                 extension_prefiltered: true,
+                dir_has_hidden,
             },
         );
         let should_continue = act(shared, worker, action);
         reset_to_directory(&mut worker.path, &path);
         if !should_continue {
-            return;
+            worker.pending_dirs.clear();
+            return None;
+        }
+        if worker.pending_dirs.len() >= PENDING_DIRS_BATCH_LIMIT {
+            shared.schedule_batch(&worker.queue, &mut worker.pending_dirs);
         }
     }
-    if end_index < worker.listing.entries().len() {
+    if end_index < worker.listing.len() {
         if shared.should_stop() {
-            return;
+            worker.pending_dirs.clear();
+            return None;
         }
+        let next_local = flush_pending_dirs(shared, worker, pool.is_some());
         let listing = std::mem::take(&mut worker.listing);
         shared.schedule_shared(ParallelTask::Continuation(Box::new(Continuation {
             path,
@@ -1154,12 +1275,13 @@ fn walk_directory(
             listing,
             next_entry: end_index,
         })));
-        return;
+        return next_local;
     }
     while let Some(error) = worker.listing.take_deferred_error() {
         if shared.should_stop() {
+            worker.pending_dirs.clear();
             worker.listing.shrink_if_oversized();
-            return;
+            return None;
         }
         if !shared.record_error(
             WalkOperation::ReadDir,
@@ -1167,11 +1289,13 @@ fn walk_directory(
             error.source.into_io_error(),
             false,
         ) {
+            worker.pending_dirs.clear();
             worker.listing.shrink_if_oversized();
-            return;
+            return None;
         }
     }
     worker.listing.shrink_if_oversized();
+    flush_pending_dirs(shared, worker, pool.is_some())
 }
 
 /// Carries out what classification decided about one entry. The entry's path
@@ -1185,14 +1309,14 @@ fn act(shared: &Shared, worker: &mut WorkerScratch, action: EntryAction) -> bool
     match action {
         EntryAction::Skip => true,
         EntryAction::Descend(task) => {
-            shared.schedule(&worker.queue, ParallelTask::Directory(task));
+            worker.pending_dirs.push(ParallelTask::Directory(task));
             true
         }
         // The visitor is asked first, because its verdict may prune the
         // directory. A pruned task is dropped before it is ever counted.
         EntryAction::DescendAndEmit(entry, task) => match shared.emit(worker, entry) {
             EmitOutcome::Descend => {
-                shared.schedule(&worker.queue, ParallelTask::Directory(task));
+                worker.pending_dirs.push(ParallelTask::Directory(task));
                 true
             }
             EmitOutcome::Prune => true,
@@ -1207,7 +1331,7 @@ fn act(shared: &Shared, worker: &mut WorkerScratch, action: EntryAction) -> bool
                 return false;
             }
             if let Some(task) = descend {
-                shared.schedule(&worker.queue, ParallelTask::Directory(task));
+                worker.pending_dirs.push(ParallelTask::Directory(task));
             }
             true
         }
@@ -1451,7 +1575,7 @@ mod tests {
         let shared = Shared::new(
             Arc::clone(&walker),
             &crate::SystemBackend,
-            &crate::keep_every_entry,
+            Some(&crate::keep_every_entry),
         );
         let mut queued = Vec::new();
         for _ in 0..dirs {
@@ -1536,7 +1660,7 @@ mod tests {
         let shared = Shared::new(
             Arc::clone(&walker),
             &crate::SystemBackend,
-            &crate::keep_every_entry,
+            Some(&crate::keep_every_entry),
         );
 
         // The trial's shape: everything it has, queued at once, is still
@@ -1566,7 +1690,7 @@ mod tests {
         let shared = Shared::new(
             Arc::clone(&walker),
             &crate::SystemBackend,
-            &crate::keep_every_entry,
+            Some(&crate::keep_every_entry),
         );
         shared
             .work_seen
@@ -1588,7 +1712,11 @@ mod tests {
         for close_first in [false, true] {
             let cancellation = CancellationToken::default();
             let walker = Arc::new(Walker::new(".").cancellation(cancellation.clone()));
-            let mut shared = Shared::new(walker, &crate::SystemBackend, &crate::keep_every_entry);
+            let mut shared = Shared::new(
+                walker,
+                &crate::SystemBackend,
+                Some(&crate::keep_every_entry),
+            );
             let (sink, receiver) = crate::parallel_stream::test_sink(1);
             let control = sink.control();
             shared.sink = Some(sink);
@@ -1623,7 +1751,7 @@ mod tests {
         let shared = Arc::new(Shared::new(
             walker,
             &crate::SystemBackend,
-            &crate::keep_every_entry,
+            Some(&crate::keep_every_entry),
         ));
 
         catch_worker_panic(&shared, || panic!("injected worker panic"));
@@ -1766,7 +1894,7 @@ mod tests {
         let shared = Shared::new(
             Arc::clone(&walker),
             &crate::SystemBackend,
-            &crate::keep_every_entry,
+            Some(&crate::keep_every_entry),
         );
 
         // Three roots' worth of a trial-sized tree, queued together.
@@ -2399,7 +2527,11 @@ mod tests {
         );
         let (sink, receiver) = crate::parallel_stream::test_sink(1);
         drop(receiver);
-        let mut shared = Shared::new(Arc::clone(&walker), &backend, &crate::keep_every_entry);
+        let mut shared = Shared::new(
+            Arc::clone(&walker),
+            &backend,
+            Some(&crate::keep_every_entry),
+        );
         shared.sink = Some(sink);
         let shared = Arc::new(shared);
         let result = super::run(&walker, &backend, shared)
@@ -2457,7 +2589,11 @@ mod tests {
                 .threads(4)
                 .error_policy(ErrorPolicy::Abort),
         );
-        let shared = Shared::new(walker, &crate::SystemBackend, &crate::keep_every_entry);
+        let shared = Shared::new(
+            walker,
+            &crate::SystemBackend,
+            Some(&crate::keep_every_entry),
+        );
         let mut worker = super::WorkerScratch::new(0);
         let stealer = worker.queue.stealer();
         let _ = take_worker_spawn_attempts();
@@ -2487,7 +2623,11 @@ mod tests {
         );
         let (sink, receiver) = crate::parallel_stream::test_sink(1);
         drop(receiver);
-        let mut shared = Shared::new(walker, &crate::SystemBackend, &crate::keep_every_entry);
+        let mut shared = Shared::new(
+            walker,
+            &crate::SystemBackend,
+            Some(&crate::keep_every_entry),
+        );
         shared.sink = Some(sink);
         let mut worker = super::WorkerScratch::new(0);
         let stealer = worker.queue.stealer();
@@ -2497,6 +2637,7 @@ mod tests {
             "a closed stream sink must stop the current listing"
         );
         assert!(shared.should_stop());
+        assert!(worker.pending_dirs.is_empty());
         assert!(worker.queue.is_empty());
         assert!(worker.queue.pop().is_none());
         assert!(stealer.is_empty());
@@ -2509,16 +2650,22 @@ mod tests {
         assert_eq!(take_worker_spawn_attempts(), 0);
 
         // 3. Control case: ErrorPolicy::Collect without a closed sink records
-        // the error and does schedule the descent task.
+        // the error and buffers the descent task for batched scheduling.
         let walker = Arc::new(
             Walker::new(&root)
                 .threads(4)
                 .error_policy(ErrorPolicy::Collect),
         );
-        let shared = Shared::new(walker, &crate::SystemBackend, &crate::keep_every_entry);
+        let shared = Shared::new(
+            walker,
+            &crate::SystemBackend,
+            Some(&crate::keep_every_entry),
+        );
         let mut worker = super::WorkerScratch::new(0);
         assert!(super::act(&shared, &mut worker, make_action()));
         assert!(!shared.should_stop());
+        assert_eq!(worker.pending_dirs.len(), 1);
+        assert!(super::flush_pending_dirs(&shared, &mut worker, false).is_none());
         assert_eq!(shared.coordinator.pending(), 1);
         assert!(worker.queue.pop().is_some());
         assert_eq!(lock(&shared.errors).len(), 1);
@@ -2721,7 +2868,7 @@ mod tests {
         let shared = Arc::new(Shared::new(
             Arc::clone(&walker),
             &crate::SystemBackend,
-            &crate::keep_every_entry,
+            Some(&crate::keep_every_entry),
         ));
         let result = super::run(&walker, &crate::SystemBackend, Arc::clone(&shared))
             .expect("wide parallel walk succeeds");
@@ -2753,7 +2900,11 @@ mod tests {
 
         // Verify `try_take` only probes `&stealers[..spawned_workers]`.
         let walker = Arc::new(Walker::new(&root).threads(4));
-        let shared = Shared::new(walker, &crate::SystemBackend, &crate::keep_every_entry);
+        let shared = Shared::new(
+            walker,
+            &crate::SystemBackend,
+            Some(&crate::keep_every_entry),
+        );
         let w0 = super::WorkerScratch::new(0);
         let w1 = super::WorkerScratch::new(1);
         let w2 = super::WorkerScratch::new(2);
@@ -2826,7 +2977,11 @@ mod tests {
     fn multi_root_enqueue_stops_promptly_on_cancellation() {
         let token = CancellationToken::default();
         let walker = Arc::new(Walker::new(".").threads(4).cancellation(token.clone()));
-        let shared = Shared::new(walker, &crate::SystemBackend, &crate::keep_every_entry);
+        let shared = Shared::new(
+            walker,
+            &crate::SystemBackend,
+            Some(&crate::keep_every_entry),
+        );
         let produced = AtomicUsize::new(0);
         let make_task = |index| crate::classify::RootTask {
             task: crate::classify::DirectoryTask {
@@ -2864,7 +3019,11 @@ mod tests {
 
         // Also verify `None` returned by `build_root_task` stops immediately.
         let walker = Arc::new(Walker::new(".").threads(4));
-        let shared = Shared::new(walker, &crate::SystemBackend, &crate::keep_every_entry);
+        let shared = Shared::new(
+            walker,
+            &crate::SystemBackend,
+            Some(&crate::keep_every_entry),
+        );
         let built = AtomicUsize::new(0);
         let roots = (0..1_000).map(|index| {
             let count = built.fetch_add(1, Ordering::Relaxed);
