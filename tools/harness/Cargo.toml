@@ -9,7 +9,10 @@ publish = false
 
 [dependencies]
 corpus = { path = "../corpus" }
-ferralk = { path = "../..", features = ["unstable-test-hooks"] }
+# Without default features, so `cargo test --workspace --no-default-features`
+# replays the corpus on the portable backend; a plain workspace run selects
+# ferralk's defaults and with them the native Linux backend.
+ferralk = { path = "../..", default-features = false, features = ["unstable-test-hooks"] }
 ferralk-glob = { path = "../../crates/ferralk-glob", features = ["unstable-test-hooks"] }
 jsonschema.workspace = true
 serde_json.workspace = true

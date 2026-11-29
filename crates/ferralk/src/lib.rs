@@ -4739,8 +4739,9 @@ pub(crate) fn defer_entry_stat_error(
     }
 }
 
-/// Selects the feature-gated native backend where it is available and the
-/// portable backend everywhere else.
+/// Selects the native backend where it is available and enabled (on Linux by
+/// default, through the `native-linux` default feature) and the portable
+/// backend everywhere else.
 struct SystemBackend;
 
 #[cfg(any(

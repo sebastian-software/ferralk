@@ -9,9 +9,10 @@
   parity.
 - Read `docs/adr/README.md` before proposing architectural changes. Accepted
   ADRs are project constraints, not decisions to re-litigate in routine work.
-- Test `native-macos` changes on macOS and `native-linux` changes on Linux. The
-  corresponding CI jobs cover the other platform and compile its cfg-gated
-  fuzz targets.
+- Test `native-macos` changes on macOS and `native-linux` changes on Linux.
+  `native-linux` is a default feature, so a Linux change is tested in both
+  modes: the default build and `--no-default-features`. The corresponding CI
+  jobs cover the other platform and compile its cfg-gated fuzz targets.
 - Follow `CONTRIBUTING.md#communicate-pre-10-contract-changes`: PR titles use
   Conventional Commit syntax. Since 1.0 the contract in `docs/stability.md` is
   in force: a consumer-visible change to it needs `!` and a filled-in

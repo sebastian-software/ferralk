@@ -8,7 +8,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-ferralk = { path = "../.." }
+ferralk = { path = "../..", default-features = false }
 ferralk-glob = { path = "../../crates/ferralk-glob" }
 serde_json.workspace = true
 

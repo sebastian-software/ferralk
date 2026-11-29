@@ -108,9 +108,14 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-# Experimental native backends. Their names and selected implementations are
-# outside the 1.x semver contract and may change in a minor release.
+# The Linux `getdents64` backend is on by default (ADR-0010, amended
+# 2026-11-29). It applies only on Linux; `default-features = false` keeps the
+# portable `std::fs` backend there too. Both selections are part of the 1.x
+# contract, see docs/stability.md.
+default = ["native-linux"]
 native-linux = []
+# The macOS backend stays opt-in and experimental: it links Darwin's private
+# `__getdirentries64`. Outside the 1.x semver contract.
 native-macos = []
 # Development-only corpus and fuzz hooks. No item enabled by this feature is
 # covered by the 1.x semver contract.

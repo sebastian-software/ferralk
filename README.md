@@ -75,7 +75,8 @@ compatible with zlob and deliberately has no C ABI.
 - **Safe Rust, with a named exception list.** The matcher crate forbids
   `unsafe` outright; the workspace denies it, so every remaining occurrence
   sits under an explicit `allow` in a file CI names with the reason it is
-  there: the two opt-in native backends and their parity fixtures, one
+  there: the two native backends (Linux's on by default, macOS's opt-in)
+  and their parity fixtures, one
   `sysctlbyname` query that sizes the default worker budget on Apple Silicon,
   and two counting allocators that exist only in test targets. A file that
   starts carrying `unsafe` fails CI, and so does a list entry that no longer
@@ -272,8 +273,10 @@ once:
 
 The margin on named folders depends on how much they leave out: Home
 Assistant's `homeassistant/` holds more than half the project, so there is
-little to skip. The opt-in `native-linux` backend closes part of the gap to
-zlob on full searches. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-28)
+little to skip. These rows are the portable backend, the default build when
+they were measured. On Linux the default build now uses the `native-linux`
+backend, which takes 9.50, 1.13 and 3.55 ms for the every-folder searches and
+closes part of the gap to zlob. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-28)
 has every arm, the exact versions, the macOS numbers and how to rerun it; the
 [Palamedes adoption](docs/palamedes-adoption.md) report measures the same
 question inside a real consumer.
@@ -340,10 +343,11 @@ historical audit records.
 - Keep matching byte-first and portable. On Windows, the public API preserves
   native paths while normalizing only the matcher input representation.
 
-The default portable backend is the stable target. The `native-linux` and
-`native-macos` features are experimental and may be renamed or removed in a
-1.x minor release; everything behind them is outside the 1.x compatibility
-contract.
+On Linux the default build reads directories through the native
+`getdents64` backend, and `default-features = false` keeps the portable
+`std::fs` backend; both selections are part of the 1.x contract. macOS and
+Windows use the portable backend. The opt-in `native-macos` feature is
+experimental and outside the 1.x compatibility contract.
 
 ## Development
 

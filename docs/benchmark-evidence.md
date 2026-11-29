@@ -29,7 +29,7 @@ harness's `--repos` mode. Lower is better.
 | | |
 | --- | --- |
 | Runner | Blacksmith `blacksmith-4vcpu-ubuntu-2404`: 4 vCPU Intel Xeon under KVM, Linux 6.6, ext4 |
-| Ferralk version | 1.2.1 at `801cb9a`, the default build (portable backend) |
+| Ferralk version | 1.2.1 at `801cb9a`, the default build of that revision (portable backend; Linux builds default to `native-linux` since the ADR-0010 amendment of 2026-11-29) |
 | Toolchains | rustc 1.99.1, release profile; Node.js 26.13.1 |
 | Rust libraries | zlob 1.8.3, `ignore` 0.4.35, `jwalk` 0.9.0, `globset` 0.4.22, `walkdir` 2.5.1 |
 | Node.js libraries | `tinyglobby` 0.2.17, `fast-glob` 3.3.3, `glob` 14.0.6, `fdir` 6.5.0 + `picomatch` 4.0.7 |
@@ -112,7 +112,7 @@ fifteen samples of 100,000 matches.
   Assistant's `homeassistant/` holds more than half the project, and there
   zlob is ahead.
 - **Where every folder has to be read, zlob 1.8 is ahead**, by 1.6–1.7x on
-  the default build and 1.2–1.5x with `native-linux`. The
+  the portable build and 1.2–1.5x with `native-linux`. The
   [zlob 1.8 research](https://github.com/sebastian-software/ferralk/pull/527)
   traces most of that to user-space work per entry: the syscalls are nearly
   the same. Ferralk is

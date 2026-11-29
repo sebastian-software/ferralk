@@ -1410,6 +1410,100 @@ mod tests {
         fs::remove_dir_all(root).expect("remove descriptor-close fixture");
     }
 
+    /// `native-linux` is a default feature, so this is what a consumer gets
+    /// without asking. The runtime fallback must hold for that build: a
+    /// `getdents64` that reports `ENOSYS` before its first batch hands the
+    /// open descriptor to the portable reader, and once the latch is set the
+    /// whole walk returns exactly what the portable backend returns.
+    #[cfg(feature = "default")]
+    #[test]
+    fn the_default_build_reads_natively_and_falls_back_on_enosys() {
+        const {
+            assert!(
+                cfg!(feature = "native-linux"),
+                "native-linux is one of the default features"
+            );
+        };
+        let root = fixture_root("default-build-fallback");
+        for branch in 0..8 {
+            let nested = root.join(format!("branch-{branch}/nested"));
+            fs::create_dir_all(&nested).expect("create nested directory");
+            fs::write(nested.join("main.rs"), b"fixture").expect("write source");
+            fs::write(nested.join("notes.txt"), b"fixture").expect("write other file");
+        }
+        let walker = || {
+            Walker::new(&root)
+                .include("**/*.rs")
+                .expect("valid include")
+                .error_policy(ErrorPolicy::Collect)
+                .options(WalkOptions::default().sort(true))
+        };
+        let paths = |result: crate::WalkResult| {
+            assert!(result.errors().is_empty(), "the walk reports no errors");
+            result
+                .entries()
+                .iter()
+                .map(|entry| entry.path().to_path_buf())
+                .collect::<Vec<_>>()
+        };
+        let portable = paths(
+            walker()
+                .collect_with(&StdBackend)
+                .expect("portable walk succeeds"),
+        );
+        assert_eq!(portable.len(), 8);
+        assert_eq!(
+            paths(walker().collect().expect("native walk succeeds")),
+            portable,
+            "the native default selects what the portable backend selects"
+        );
+
+        let mut buffer = vec![0_u8; BUFFER_SIZE];
+        let mut listing = Listing::default();
+        let used_portable_fallback = read_open_directory_with_portable_fallback(
+            &root,
+            None,
+            false,
+            &mut buffer,
+            &mut listing,
+            |directory, path, buffer, listing| {
+                read_directory_from_open_directory_with_read_batch(
+                    directory,
+                    path,
+                    buffer,
+                    listing,
+                    |_, _| {
+                        Err(ReadBatchError::Io(std::io::Error::from_raw_os_error(
+                            libc::ENOSYS,
+                        )))
+                    },
+                )
+            },
+        )
+        .expect("ENOSYS before the first batch falls back");
+        assert!(used_portable_fallback);
+        assert_eq!(
+            listing.entries().len(),
+            8,
+            "the portable reader listed the root"
+        );
+
+        let _latch = force_unsupported_latch_for_test(&root);
+        for threads in [1, 4] {
+            assert_eq!(
+                paths(
+                    walker()
+                        .threads(threads)
+                        .collect()
+                        .expect("latched walk succeeds")
+                ),
+                portable,
+                "a latched walk on {threads} threads is the portable walk"
+            );
+        }
+        fs::remove_dir_all(root).expect("remove default-build fixture");
+    }
+
     #[test]
     fn latched_unsupported_walks_descendants_in_serial_and_default_parallel_modes() {
         let root = fixture_root("latched-walker");

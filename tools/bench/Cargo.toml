@@ -17,7 +17,10 @@ zlob-oracle = ["dep:zlob"]
 # The walker is a dependency rather than a dev-dependency because the
 # Callgrind harness is a binary target, and a binary cannot see dev-only
 # dependencies.
-ferralk = { path = "../.." }
+# Without default features, so every lane measures the backend its name says:
+# the portable lanes stay portable now that `native-linux` is a default, and
+# `--features native-linux` selects the native one.
+ferralk = { path = "../..", default-features = false }
 ferralk-glob = { path = "../../crates/ferralk-glob" }
 zlob = { version = "1.8.3", optional = true }
 
