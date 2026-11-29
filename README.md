@@ -24,8 +24,8 @@ the first directory read to the last match, so nothing is lost to a UTF-8
 conversion.
 
 On the Linux kernel, React and Home Assistant, the
-[benchmarks](#benchmarks) below put it ahead of `ignore`, `jwalk`, `walkdir`
-and every Node.js library measured. Where the pattern names its folders, it
+[benchmarks](#benchmarks) below put it ahead of `glob`, `ignore`, `jwalk`,
+`walkdir` and every Node.js library measured. Where the pattern names its folders, it
 is the fastest walker on the kernel and on React, more than 6x ahead of
 hand-pruned `ignore` on the kernel; where every folder has to be read, the Zig
 library zlob 1.8 is faster. Matching a single path takes 6 ns, a third of the
@@ -246,6 +246,7 @@ Every library had to find the same files before it was timed. Lower is better.
 | zlob 1.8 | 8.36 ms | 0.26 ms | **1.38 ms** |
 | `ignore`, pruning written by hand | 2.73 ms | 1.18 ms | 5.06 ms |
 | `jwalk` + `globset` | 33.11 ms | 2.80 ms | 13.98 ms |
+| `glob` | 5.16 ms | 0.35 ms | 13.78 ms |
 | `tinyglobby` (Node.js) | 1.68 ms | 0.45 ms | 9.58 ms |
 | `fast-glob` (Node.js) | 2.88 ms | 0.51 ms | 15.15 ms |
 
@@ -257,6 +258,7 @@ Every library had to find the same files before it was timed. Lower is better.
 | zlob 1.8 | **6.89 ms** | **0.89 ms** | **2.97 ms** |
 | `ignore` | 19.30 ms | 3.73 ms | 7.64 ms |
 | `jwalk` + `globset` | 35.25 ms | 3.65 ms | 12.85 ms |
+| `glob` | 141.68 ms | 17.03 ms | 27.69 ms |
 | `fdir` + `picomatch` (Node.js) | 46.52 ms | 4.61 ms | 17.93 ms |
 | `fast-glob` (Node.js) | 83.39 ms | 8.47 ms | 33.54 ms |
 
@@ -269,6 +271,7 @@ once:
 | zlob 1.8 | 18 ns | **2 ns** |
 | `wax` | 22 ns | 22 ns |
 | `globset` | 37 ns | 38 ns |
+| `glob` | 60 ns | 72 ns |
 | `picomatch` (Node.js) | 48 ns | 50 ns |
 
 The margin on named folders depends on how much they leave out: Home

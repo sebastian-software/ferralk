@@ -31,10 +31,10 @@ harness's `--repos` mode. Lower is better.
 | Runner | Blacksmith `blacksmith-4vcpu-ubuntu-2404`: 4 vCPU Intel Xeon under KVM, Linux 6.6, ext4 |
 | Ferralk version | 1.2.1 at `bb0a631`, the default build of that revision (`native-linux` backend, the Linux default since the ADR-0010 amendment of 2026-11-29); not yet released |
 | Toolchains | rustc 1.99.1, release profile; Node.js 26.13.1 |
-| Rust libraries | zlob 1.8.3, `ignore` 0.4.35, `jwalk` 0.9.0, `globset` 0.4.22, `walkdir` 2.5.1, `wax` 0.7.0 |
+| Rust libraries | zlob 1.8.3, `ignore` 0.4.35, `jwalk` 0.9.0, `globset` 0.4.22, `walkdir` 2.5.1, `wax` 0.7.0, `glob` 0.3.4, `glob-match` 0.2.1 |
 | Node.js libraries | `tinyglobby` 0.2.17, `fast-glob` 3.3.3, `glob` 14.0.6, `fdir` 6.5.0 + `picomatch` 4.0.7, `micromatch` 4.0.8, `minimatch` 11.0.9 |
 | Threads | 4 for every parallel arm |
-| Method | Three independent jobs on fresh runners ([run 46234405489](https://github.com/sebastian-software/ferralk/actions/runs/46234405489)). A cell is the median of the three jobs' Criterion point estimates, or for Node.js of the three jobs' medians of ten samples (fifteen samples of 100,000 matches for the matchers). The Rust walker rows come from the native-backend step, so every Rust arm in a column shared its job. Warm cache. |
+| Method | Three independent jobs on fresh runners ([run 46234405489](https://github.com/sebastian-software/ferralk/actions/runs/46234405489)). A cell is the median of the three jobs' Criterion point estimates, or for Node.js of the three jobs' medians of ten samples (fifteen samples of 100,000 matches for the matchers). The Rust walker rows come from the native-backend step, so every Rust arm in a column shared its job. The `glob` and `glob-match` rows were added a day later from the same three-job setup ([run 46247416661](https://github.com/sebastian-software/ferralk/actions/runs/46247416661)). Warm cache. |
 
 | Repository | Tag | Files | Every folder | Matches | Named folders | Matches |
 | --- | --- | ---: | --- | ---: | --- | ---: |
@@ -50,6 +50,11 @@ directory named `page.spec.ts`. On that query `tinyglobby` also returns the 13
 files inside it, 4,429 instead of 4,416, so it is reported and not timed
 there.
 
+The `glob` crate has no braces, so its arm walks once per alternative
+(`**/*.c`, then `**/*.h`) and adds the counts. It also returns directories
+whose names match, so each result is checked with `is_file`, as a caller
+would. `glob-match` reads the pattern on every call, like `fast-glob`.
+
 ### Search named folders
 
 | Library | Linux kernel | React | Home Assistant |
@@ -60,6 +65,7 @@ there.
 | `ignore`, globs as overrides | 16.16 ms | 2.73 ms | 7.73 ms |
 | `jwalk` + `globset` | 33.11 ms | 2.80 ms | 13.98 ms |
 | `walkdir` + `globset`, serial | 49.71 ms | 3.84 ms | 20.84 ms |
+| `glob`, serial | 5.16 ms | 0.35 ms | 13.78 ms |
 | `tinyglobby` (Node.js) | 1.68 ms | 0.45 ms | 9.58 ms |
 | `fast-glob` (Node.js) | 2.88 ms | 0.51 ms | 15.15 ms |
 | `glob` (Node.js) | 3.56 ms | 0.63 ms | 16.37 ms |
@@ -74,6 +80,7 @@ there.
 | `ignore`, globs as overrides | 19.30 ms | 3.73 ms | 7.64 ms |
 | `jwalk` + `globset` | 35.25 ms | 3.65 ms | 12.85 ms |
 | `walkdir` + `globset`, serial | 53.07 ms | 4.49 ms | 20.15 ms |
+| `glob`, serial | 141.68 ms | 17.03 ms | 27.69 ms |
 | `fdir` + `picomatch` (Node.js) | 46.52 ms | 4.61 ms | 17.93 ms |
 | `tinyglobby` (Node.js) | 52.32 ms | — | 22.93 ms |
 | `fast-glob` (Node.js) | 83.39 ms | 8.47 ms | 33.54 ms |
@@ -97,6 +104,8 @@ zlob included.
 | `wax` | 22 ns | 22 ns |
 | `globset` | 37 ns | 38 ns |
 | `fast-glob` (Rust) | 52 ns | 59 ns |
+| `glob` | 60 ns | 72 ns |
+| `glob-match` | 80 ns | 83 ns |
 | `picomatch` (Node.js) | 47.8 ns | 50.2 ns |
 | `micromatch` (Node.js) | 45.7 ns | 50.0 ns |
 | `minimatch` (Node.js) | 50.7 ns | 38.6 ns |
@@ -115,8 +124,9 @@ zlob included.
   [#527](https://github.com/sebastian-software/ferralk/pull/527) and the
   native default of [#529](https://github.com/sebastian-software/ferralk/pull/529).
   Ferralk is ahead of every other Rust crate and every Node.js library here.
-- **Matching is the widest margin**: 6 ns against 18–37 ns for the compiled
-  Rust matchers and 40–50 ns for the Node.js ones.
+- **Matching is the widest margin**: 6 ns against 18–37 ns for zlob, `wax`
+  and `globset`, 60–80 ns for `glob` and `glob-match`, and 40–50 ns for the
+  Node.js matchers.
 - **One runner and one cache state.** Single jobs spread by up to a third on
   the Home Assistant rows, which is why a cell is a median of three. The same
   jobs on Blacksmith's macOS profile (`blacksmith-6vcpu-macos-26`, an Apple M4
