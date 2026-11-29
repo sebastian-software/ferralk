@@ -1014,30 +1014,50 @@ pub(crate) struct EntryChunk {
     bytes: Vec<u8>,
 }
 
+/// Heap-allocated backing for a non-chunked [`WalkEntry`] on Unix.
+///
+/// Boxing the owned variant keeps [`EntryStorage`] at 16 bytes and [`WalkEntry`]
+/// at 24 bytes on 64-bit Unix so chunked `collect()` results take less than half
+/// the memory bandwidth during materialization, merge, and drop.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct OwnedEntry {
+    path: PathBuf,
+    root: Arc<SharedRoot>,
+    metadata: Option<Box<fs::Metadata>>,
+}
+
 /// Backing storage for one [`WalkEntry`]'s path and walk root.
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) enum EntryStorage {
+    Owned(Box<OwnedEntry>),
+    Chunked {
+        chunk: Arc<EntryChunk>,
+        start: u32,
+        len: u16,
+    },
+}
+
+/// Backing storage for one [`WalkEntry`]'s path and walk root.
+#[cfg(not(unix))]
 #[derive(Clone)]
 pub(crate) enum EntryStorage {
     Owned {
         path: PathBuf,
         root: Arc<SharedRoot>,
     },
-    #[cfg(unix)]
-    Chunked {
-        chunk: Arc<EntryChunk>,
-        start: u32,
-        len: u32,
-    },
 }
 
+#[cfg(unix)]
 impl EntryStorage {
     #[inline]
     fn path_bytes(&self) -> &[u8] {
         match self {
-            Self::Owned { path, .. } => path.as_os_str().as_encoded_bytes(),
-            #[cfg(unix)]
+            Self::Owned(owned) => owned.path.as_os_str().as_encoded_bytes(),
             Self::Chunked { chunk, start, len } => {
                 let start = *start as usize;
-                &chunk.bytes[start..start + *len as usize]
+                &chunk.bytes[start..start + usize::from(*len)]
             }
         }
     }
@@ -1045,8 +1065,7 @@ impl EntryStorage {
     #[inline]
     fn path(&self) -> &Path {
         match self {
-            Self::Owned { path, .. } => path.as_path(),
-            #[cfg(unix)]
+            Self::Owned(owned) => owned.path.as_path(),
             Self::Chunked { .. } => {
                 use std::os::unix::ffi::OsStrExt;
                 Path::new(OsStr::from_bytes(self.path_bytes()))
@@ -1057,25 +1076,125 @@ impl EntryStorage {
     #[inline]
     fn shared_root(&self) -> &Arc<SharedRoot> {
         match self {
-            Self::Owned { root, .. } => root,
-            #[cfg(unix)]
+            Self::Owned(owned) => &owned.root,
             Self::Chunked { chunk, .. } => &chunk.root,
+        }
+    }
+
+    #[inline]
+    fn metadata(&self) -> Option<&fs::Metadata> {
+        match self {
+            Self::Owned(owned) => owned.metadata.as_deref(),
+            Self::Chunked { .. } => None,
+        }
+    }
+
+    fn into_path(self) -> PathBuf {
+        match self {
+            Self::Owned(owned) => owned.path,
+            Self::Chunked { .. } => PathBuf::from(self.path()),
+        }
+    }
+
+    fn take_owned_box(self) -> Option<Box<OwnedEntry>> {
+        match self {
+            Self::Owned(owned) => Some(owned),
+            Self::Chunked { .. } => None,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl EntryStorage {
+    #[inline]
+    fn path_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned { path, .. } => path.as_os_str().as_encoded_bytes(),
+        }
+    }
+
+    #[inline]
+    fn path(&self) -> &Path {
+        match self {
+            Self::Owned { path, .. } => path.as_path(),
+        }
+    }
+
+    #[inline]
+    fn shared_root(&self) -> &Arc<SharedRoot> {
+        match self {
+            Self::Owned { root, .. } => root,
         }
     }
 
     fn into_path(self) -> PathBuf {
         match self {
             Self::Owned { path, .. } => path,
-            #[cfg(unix)]
-            Self::Chunked { .. } => PathBuf::from(self.path()),
         }
     }
 
     fn take_owned_path(self) -> Option<PathBuf> {
         match self {
             Self::Owned { path, .. } => Some(path),
-            #[cfg(unix)]
-            Self::Chunked { .. } => None,
+        }
+    }
+}
+
+/// Reusable allocation cache for owned [`WalkEntry`] values built for visitors
+/// or streams.
+///
+/// When a visitor returns [`Verdict::Skip`], [`Verdict::Prune`], or
+/// [`Verdict::Stop`], returning the discarded entry here keeps both its heap
+/// container (on Unix) and its `PathBuf` capacity alive for the next entry so
+/// skipped entries do not allocate.
+#[derive(Default)]
+pub(crate) struct EntrySpare {
+    #[cfg(unix)]
+    boxed: Option<Box<OwnedEntry>>,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl EntrySpare {
+    #[cfg(unix)]
+    pub(crate) fn build_entry(
+        &mut self,
+        path: &Path,
+        root: Arc<SharedRoot>,
+        emitted: EmittedEntry,
+    ) -> WalkEntry {
+        if let Some(mut owned) = self.boxed.take() {
+            owned.path.clear();
+            owned.path.as_mut_os_string().push(path.as_os_str());
+            owned.root = root;
+            owned.metadata = emitted.metadata;
+            return WalkEntry::from_boxed(owned, emitted.is_dir, emitted.is_symlink, emitted.depth);
+        }
+        emitted.with_path(path.to_path_buf(), root)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn build_entry(
+        &mut self,
+        path: &Path,
+        root: Arc<SharedRoot>,
+        emitted: EmittedEntry,
+    ) -> WalkEntry {
+        emitted.with_path(own_path(&mut self.path, path), root)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn recycle(&mut self, entry: WalkEntry) {
+        if let Some(mut owned) = entry.take_owned_box() {
+            owned.metadata = None;
+            self.boxed = Some(owned);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn recycle(&mut self, entry: WalkEntry) {
+        if let Some(path) = entry.take_owned_path() {
+            self.path = path;
         }
     }
 }
@@ -1123,20 +1242,11 @@ const PENDING_FLAG_SYMLINK: u8 = 1 << 1;
 
 #[cfg(unix)]
 impl EntryCollector {
-    pub(crate) fn push_emitted(&mut self, walker: &Walker, path: &Path, emitted: EmittedEntry) {
-        let bytes = path.as_os_str().as_encoded_bytes();
-        if emitted.metadata.is_some()
-            || bytes.len() > usize::from(u16::MAX)
-            || emitted.depth > usize::from(u16::MAX)
-            || bytes.len() > ENTRY_CHUNK_BYTES
-        {
-            let root = Arc::clone(&walker.roots[emitted.root].shared);
-            self.push_entry(emitted.with_path(path.to_path_buf(), root));
-            return;
-        }
+    #[inline]
+    fn chunk_for_write(&mut self, root: usize, total_len: usize) -> (u32, u32, &mut Vec<u8>) {
         let need_new_chunk = match self.chunks.last() {
-            Some((root, buf)) => {
-                *root != emitted.root || buf.len() + bytes.len() > ENTRY_CHUNK_BYTES
+            Some((chunk_root, buf)) => {
+                *chunk_root != root || buf.len() + total_len > ENTRY_CHUNK_BYTES
             }
             None => true,
         };
@@ -1149,21 +1259,35 @@ impl EntryCollector {
             } else {
                 ENTRY_CHUNK_BYTES
             };
-            self.chunks
-                .push((emitted.root, Vec::with_capacity(initial_cap)));
+            self.chunks.push((root, Vec::with_capacity(initial_cap)));
         }
         let chunk_index = (self.chunks.len() - 1) as u32;
         let (_, chunk_buf) = self.chunks.last_mut().expect("chunk exists");
         let start = chunk_buf.len() as u32;
-        if chunk_buf.len() + bytes.len() > chunk_buf.capacity() {
+        if chunk_buf.len() + total_len > chunk_buf.capacity() {
             // Grow within the 120 KiB ceiling so the first chunk never crosses
             // glibc's 128 KiB mmap threshold.
             let grown = (chunk_buf.capacity().saturating_mul(2))
                 .max(4096)
-                .max(chunk_buf.len() + bytes.len())
+                .max(chunk_buf.len() + total_len)
                 .min(ENTRY_CHUNK_BYTES);
             chunk_buf.reserve_exact(grown - chunk_buf.len());
         }
+        (chunk_index, start, chunk_buf)
+    }
+
+    pub(crate) fn push_emitted(&mut self, walker: &Walker, path: &Path, emitted: EmittedEntry) {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if emitted.metadata.is_some()
+            || bytes.len() > usize::from(u16::MAX)
+            || emitted.depth > usize::from(u16::MAX)
+            || bytes.len() > ENTRY_CHUNK_BYTES
+        {
+            let root = Arc::clone(&walker.roots[emitted.root].shared);
+            self.push_entry(emitted.with_path(path.to_path_buf(), root));
+            return;
+        }
+        let (chunk_index, start, chunk_buf) = self.chunk_for_write(emitted.root, bytes.len());
         chunk_buf.extend_from_slice(bytes);
         let flags = (u8::from(emitted.is_dir) * PENDING_FLAG_DIR)
             | (u8::from(emitted.is_symlink) * PENDING_FLAG_SYMLINK);
@@ -1173,6 +1297,59 @@ impl EntryCollector {
             len: bytes.len() as u16,
             depth: emitted.depth as u16,
             flags,
+        });
+    }
+
+    /// Appends a plain non-directory, non-symlink file directly from its
+    /// parent directory bytes and basename without materializing a temporary
+    /// `PathBuf`.
+    #[inline]
+    pub(crate) fn push_plain_file(
+        &mut self,
+        walker: &Walker,
+        root: usize,
+        dir_bytes: &[u8],
+        needs_sep: bool,
+        name_bytes: &[u8],
+        depth: usize,
+    ) {
+        let total_len = dir_bytes.len() + usize::from(needs_sep) + name_bytes.len();
+        if total_len > usize::from(u16::MAX)
+            || depth > usize::from(u16::MAX)
+            || total_len > ENTRY_CHUNK_BYTES
+        {
+            use std::os::unix::ffi::OsStringExt;
+
+            let mut owned = Vec::with_capacity(total_len);
+            owned.extend_from_slice(dir_bytes);
+            if needs_sep {
+                owned.push(b'/');
+            }
+            owned.extend_from_slice(name_bytes);
+            let path = PathBuf::from(OsString::from_vec(owned));
+            let shared_root = Arc::clone(&walker.roots[root].shared);
+            self.push_entry(WalkEntry::from_owned(
+                path,
+                shared_root,
+                false,
+                false,
+                depth,
+                None,
+            ));
+            return;
+        }
+        let (chunk_index, start, chunk_buf) = self.chunk_for_write(root, total_len);
+        chunk_buf.extend_from_slice(dir_bytes);
+        if needs_sep {
+            chunk_buf.push(b'/');
+        }
+        chunk_buf.extend_from_slice(name_bytes);
+        self.push_record(PendingEntry {
+            chunk_index,
+            start,
+            len: total_len as u16,
+            depth: depth as u16,
+            flags: 0,
         });
     }
 
@@ -1241,12 +1418,11 @@ impl EntryCollector {
                         storage: EntryStorage::Chunked {
                             chunk: Arc::clone(&chunks[record.chunk_index as usize]),
                             start: record.start,
-                            len: u32::from(record.len),
+                            len: record.len,
                         },
+                        depth: u32::from(record.depth),
                         is_dir: record.flags & PENDING_FLAG_DIR != 0,
                         is_symlink: record.flags & PENDING_FLAG_SYMLINK != 0,
-                        depth: usize::from(record.depth),
-                        metadata: None,
                     });
                 }
             }
@@ -1283,6 +1459,24 @@ impl EntryCollector {
 /// Entries are [`Clone`], so callers can retain an entry in more than one
 /// collection. Cloning preserves the captured path, walk-root identity, entry
 /// flags, depth, and optional metadata snapshot.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct WalkEntry {
+    storage: EntryStorage,
+    depth: u32,
+    is_dir: bool,
+    is_symlink: bool,
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<WalkEntry>() == 24);
+
+/// One matching filesystem entry.
+///
+/// Entries are [`Clone`], so callers can retain an entry in more than one
+/// collection. Cloning preserves the captured path, walk-root identity, entry
+/// flags, depth, and optional metadata snapshot.
+#[cfg(not(unix))]
 #[derive(Clone)]
 pub struct WalkEntry {
     storage: EntryStorage,
@@ -1307,13 +1501,45 @@ impl fmt::Debug for WalkEntry {
             .field("root", self.storage.shared_root())
             .field("is_dir", &self.is_dir)
             .field("is_symlink", &self.is_symlink)
-            .field("depth", &self.depth)
-            .field("metadata", &self.metadata)
+            .field("depth", &self.depth())
+            .field("metadata", &self.metadata())
             .finish()
     }
 }
 
 impl WalkEntry {
+    #[cfg(unix)]
+    pub(crate) fn from_owned(
+        path: PathBuf,
+        root: Arc<SharedRoot>,
+        is_dir: bool,
+        is_symlink: bool,
+        depth: usize,
+        metadata: Option<Box<fs::Metadata>>,
+    ) -> Self {
+        Self::from_boxed(
+            Box::new(OwnedEntry {
+                path,
+                root,
+                metadata,
+            }),
+            is_dir,
+            is_symlink,
+            depth,
+        )
+    }
+
+    #[cfg(unix)]
+    fn from_boxed(owned: Box<OwnedEntry>, is_dir: bool, is_symlink: bool, depth: usize) -> Self {
+        Self {
+            storage: EntryStorage::Owned(owned),
+            depth: u32::try_from(depth).unwrap_or(u32::MAX),
+            is_dir,
+            is_symlink,
+        }
+    }
+
+    #[cfg(not(unix))]
     pub(crate) const fn from_owned(
         path: PathBuf,
         root: Arc<SharedRoot>,
@@ -1336,8 +1562,15 @@ impl WalkEntry {
         self.storage.shared_root()
     }
 
+    #[cfg(unix)]
     #[inline]
-    pub(crate) fn take_owned_path(self) -> Option<PathBuf> {
+    fn take_owned_box(self) -> Option<Box<OwnedEntry>> {
+        self.storage.take_owned_box()
+    }
+
+    #[cfg(not(unix))]
+    #[inline]
+    fn take_owned_path(self) -> Option<PathBuf> {
         self.storage.take_owned_path()
     }
 
@@ -1504,7 +1737,14 @@ impl WalkEntry {
     /// Number of path components between the walk root and this entry.
     #[must_use]
     pub const fn depth(&self) -> usize {
-        self.depth
+        #[cfg(unix)]
+        {
+            self.depth as usize
+        }
+        #[cfg(not(unix))]
+        {
+            self.depth
+        }
     }
 
     /// Native basename of this entry, when the path has a final component.
@@ -1516,7 +1756,14 @@ impl WalkEntry {
     /// Metadata collected when WalkOptions metadata is enabled.
     #[must_use]
     pub fn metadata(&self) -> Option<&fs::Metadata> {
-        self.metadata.as_deref()
+        #[cfg(unix)]
+        {
+            self.storage.metadata()
+        }
+        #[cfg(not(unix))]
+        {
+            self.metadata.as_deref()
+        }
     }
 }
 
@@ -2122,11 +2369,13 @@ struct ExtensionSuffixes {
     /// Bit `b` is set when some suffix ends in byte `b`, in both cases for
     /// a suffix compared without case.
     last_bytes: [u64; 4],
-    /// True when every active include pattern of the root is an exact
-    /// `**/*.<ext>` pattern (no path prefix, no `directories_only`). For plain
-    /// files already accepted by [`Listing::admit`], this makes the full-path
-    /// glob matcher redundant once ancestor visibility is known.
-    exact_recursive: bool,
+    /// Common literal prefix when every active include pattern of the root has
+    /// the exact shape `**/*.<ext>` (empty prefix) or `<prefix>/**/*.<ext>`
+    /// (case-sensitive literal prefix without hidden components) and none is
+    /// directory-only. For plain files inside `prefix` already accepted by the
+    /// extension filter, this makes the full-path glob matcher redundant once
+    /// ancestor visibility is known.
+    exact_recursive_prefix: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2148,14 +2397,27 @@ impl FileFilter {
         // An include that can never match adds nothing; if every one is such
         // an include, the empty list accepts no file, as the includes do.
         let mut suffixes = Vec::new();
+        let mut exact_recursive_prefix: Option<&[u8]> = None;
+        let mut exact_recursive_valid = true;
         let mut has_active = false;
-        let mut all_exact_recursive = true;
         for pattern in includes {
             if pattern.never_matches {
                 continue;
             }
             has_active = true;
-            all_exact_recursive &= pattern.exact_recursive_extensions;
+            if exact_recursive_valid {
+                match (
+                    &exact_recursive_prefix,
+                    pattern.exact_recursive_prefix.as_deref(),
+                ) {
+                    (None, Some(prefix)) => exact_recursive_prefix = Some(prefix),
+                    (Some(existing), Some(prefix)) if *existing == prefix => {}
+                    _ => {
+                        exact_recursive_prefix = None;
+                        exact_recursive_valid = false;
+                    }
+                }
+            }
             let Some(extensions) = &pattern.extensions else {
                 return Self::AcceptAll;
             };
@@ -2191,8 +2453,18 @@ impl FileFilter {
         Self::Suffixes(Arc::new(ExtensionSuffixes {
             suffixes,
             last_bytes,
-            exact_recursive: has_active && all_exact_recursive,
+            exact_recursive_prefix: (has_active && exact_recursive_valid)
+                .then(|| exact_recursive_prefix.map(ToOwned::to_owned))
+                .flatten(),
         }))
+    }
+
+    #[inline]
+    fn exact_recursive_prefix(&self) -> Option<&[u8]> {
+        match self {
+            Self::Suffixes(suffixes) => suffixes.exact_recursive_prefix.as_deref(),
+            Self::Unprepared | Self::AcceptAll => None,
+        }
     }
 }
 
@@ -3435,26 +3707,102 @@ impl Walker {
     }
 }
 
-/// Whether `directory`'s root-relative path under `root` contains a hidden
-/// component (leading `.`), computed once per directory only when a filter in
-/// this walk actually depends on ancestor visibility.
-pub(crate) fn directory_has_hidden_component(
+/// Per-directory classification facts computed once before iterating its
+/// entries.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectoryClassification {
+    pub(crate) dir_has_hidden: bool,
+    pub(crate) exact_recursive_dir: bool,
+}
+
+/// Computes ancestor visibility and exact recursive-extension prefix match for
+/// `directory` under `root`, once per directory instead of per entry.
+pub(crate) fn classify_directory_context(
     walker: &Walker,
     root: usize,
     directory: &Path,
-    listing: &Listing,
-) -> bool {
-    let needed = walker.options.skip_hidden
-        || (!walker.match_hidden
-            && walker.wildcard_mode == WildcardMode::ComponentScoped
-            && listing.has_exact_recursive_prefilter());
-    if !needed {
-        return false;
+) -> DirectoryClassification {
+    let plan = &walker.roots[root];
+    let exact_recursive_dir = walker.wildcard_mode == WildcardMode::ComponentScoped
+        && plan
+            .file_filter
+            .exact_recursive_prefix()
+            .is_some_and(|prefix| {
+                if prefix.is_empty() {
+                    true
+                } else {
+                    let bytes = directory.as_os_str().as_encoded_bytes();
+                    let relative = &bytes[plan.relative_start.min(bytes.len())..];
+                    let normalized = glob_bytes(relative);
+                    let rel = normalized.as_ref();
+                    rel == prefix
+                        || (rel.len() > prefix.len()
+                            && rel.starts_with(prefix)
+                            && rel[prefix.len()] == b'/')
+                }
+            });
+    let need_hidden = walker.options.skip_hidden || (!walker.match_hidden && exact_recursive_dir);
+    let dir_has_hidden = if need_hidden {
+        let bytes = directory.as_os_str().as_encoded_bytes();
+        let relative = &bytes[plan.relative_start.min(bytes.len())..];
+        has_hidden_component(relative)
+    } else {
+        false
+    };
+    DirectoryClassification {
+        dir_has_hidden,
+        exact_recursive_dir,
     }
-    let bytes = directory.as_os_str().as_encoded_bytes();
-    let start = walker.roots[root].relative_start;
-    let relative = &bytes[start.min(bytes.len())..];
-    has_hidden_component(relative)
+}
+
+/// How a collecting frontend on Unix may emit non-dot plain files in the
+/// current directory directly into [`EntryCollector`] without building a
+/// scratch `PathBuf` or running `classify_entry`.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+pub(crate) enum PlainFileFastPath {
+    Disabled,
+    /// Every non-dot plain file in the listing matches unconditionally.
+    EmitAll,
+    /// Every non-dot plain file accepted by [`Walker::may_include_file`]
+    /// matches (used when the directory backend did not prefilter via
+    /// [`Listing::admit`]).
+    EmitIfExtensionMatches,
+}
+
+#[cfg(unix)]
+pub(crate) fn plain_file_fast_path(
+    walker: &Walker,
+    root: usize,
+    entry_depth: usize,
+    listing: &Listing,
+    dir_ctx: DirectoryClassification,
+) -> PlainFileFastPath {
+    let plan = &walker.roots[root];
+    if walker.respect_git_ignore
+        || walker.options.directories_only
+        || walker.options.metadata
+        || walker
+            .options
+            .max_depth
+            .is_some_and(|max| entry_depth > max)
+        || !plan.excludes.is_empty()
+        || (walker.options.skip_hidden && dir_ctx.dir_has_hidden)
+    {
+        return PlainFileFastPath::Disabled;
+    }
+    if plan.includes.is_empty() {
+        return PlainFileFastPath::EmitAll;
+    }
+    if dir_ctx.exact_recursive_dir && (walker.match_hidden || !dir_ctx.dir_has_hidden) {
+        if listing.is_admitted_by_reader() {
+            PlainFileFastPath::EmitAll
+        } else {
+            PlainFileFastPath::EmitIfExtensionMatches
+        }
+    } else {
+        PlainFileFastPath::Disabled
+    }
 }
 
 fn has_hidden_component(path: &[u8]) -> bool {
@@ -3755,9 +4103,11 @@ struct TraversalPattern {
     /// Such a pattern selects nothing and prunes nothing, and saying so once
     /// here keeps the decision out of every caller of the four predicates.
     never_matches: bool,
-    /// True when every brace alternative has the exact shape `**/*.<ext>` for
-    /// a plain literal extension and the pattern is not directory-only.
-    exact_recursive_extensions: bool,
+    /// Common literal prefix when every brace alternative has the exact shape
+    /// `**/*.<ext>` (empty prefix) or `<prefix>/**/*.<ext>` (case-sensitive
+    /// visible literal prefix) for a plain literal extension and the pattern is
+    /// not directory-only.
+    exact_recursive_prefix: Option<Vec<u8>>,
 }
 
 impl TraversalPattern {
@@ -3817,12 +4167,22 @@ impl TraversalPattern {
             None => Pattern::compile(pattern, options)?,
         };
         let extensions = prefilter_of_every_alternative(&alternatives, literal_extension);
-        let exact_recursive_extensions = !directories_only
+        // `PatternOptions` has setters only, and a setter that changes
+        // nothing is how to read one back.
+        let case_insensitive = options.case_insensitive(true) == options;
+        let exact_recursive_prefix = if !directories_only
             && extensions.is_some()
             && !alternatives.is_empty()
-            && alternatives
-                .iter()
-                .all(|alternative| is_pure_recursive_extension_alternative(alternative));
+        {
+            exact_recursive_extension_prefix(&alternatives[0], case_insensitive).filter(|prefix| {
+                alternatives[1..].iter().all(|alternative| {
+                    exact_recursive_extension_prefix(alternative, case_insensitive).as_deref()
+                        == Some(prefix.as_slice())
+                })
+            })
+        } else {
+            None
+        };
         Ok(Self {
             source: source.to_vec(),
             matcher,
@@ -3834,11 +4194,9 @@ impl TraversalPattern {
             // hidden literal root stays its own root.
             literal_roots: prefilter_of_every_alternative(&alternatives, literal_pattern_root),
             extensions,
-            // `PatternOptions` has setters only, and a setter that changes
-            // nothing is how to read one back.
-            case_insensitive: options.case_insensitive(true) == options,
+            case_insensitive,
             never_matches: false,
-            exact_recursive_extensions,
+            exact_recursive_prefix,
         })
     }
 
@@ -4033,12 +4391,9 @@ fn literal_pattern_root(pattern: &[u8]) -> Option<Vec<u8>> {
     (!root.is_empty()).then(|| root.to_vec())
 }
 
-/// Whether `pattern` is literally `**/*.<ext>` for a non-empty plain extension
-/// without metacharacters, periods, or separators.
-fn is_pure_recursive_extension_alternative(pattern: &[u8]) -> bool {
-    let Some(extension) = pattern.strip_prefix(b"**/*.") else {
-        return false;
-    };
+/// Whether `extension` is a non-empty plain extension without metacharacters,
+/// periods, or separators.
+fn is_plain_recursive_extension(extension: &[u8]) -> bool {
     !extension.is_empty()
         && !extension.iter().any(|&byte| {
             matches!(
@@ -4046,6 +4401,39 @@ fn is_pure_recursive_extension_alternative(pattern: &[u8]) -> bool {
                 b'.' | b'/' | b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\' | b'(' | b')' | b'|'
             )
         })
+}
+
+/// Extracts the literal directory prefix when `pattern` is literally
+/// `**/*.<ext>` (empty prefix) or `<prefix>/**/*.<ext>` (case-sensitive visible
+/// literal prefix) for a plain non-empty extension.
+fn exact_recursive_extension_prefix(pattern: &[u8], case_insensitive: bool) -> Option<Vec<u8>> {
+    if let Some(extension) = pattern.strip_prefix(b"**/*.") {
+        return is_plain_recursive_extension(extension).then(Vec::new);
+    }
+    if case_insensitive {
+        return None;
+    }
+    let marker = b"/**/*.";
+    let pos = memchr::memmem::rfind(pattern, marker)?;
+    let prefix = &pattern[..pos];
+    let extension = &pattern[pos + marker.len()..];
+    if !is_plain_recursive_extension(extension)
+        || prefix.is_empty()
+        || prefix.starts_with(b"/")
+        || prefix.ends_with(b"/")
+        || prefix.iter().any(|&byte| {
+            matches!(
+                byte,
+                b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\' | b'(' | b')' | b'|'
+            )
+        })
+        || !prefix
+            .split(|&byte| byte == b'/')
+            .all(|component| !component.is_empty() && component.first() != Some(&b'.'))
+    {
+        return None;
+    }
+    Some(prefix.to_vec())
 }
 
 fn literal_extension(pattern: &[u8]) -> Option<Vec<u8>> {
@@ -5017,22 +5405,12 @@ impl Listing {
             && entry.name().as_encoded_bytes().first() != Some(&b'.')
     }
 
-    /// Whether the listing currently has an exact `**/*.<ext>` prefilter that
-    /// may consult ancestor visibility when `!walker.match_hidden`.
+    /// Whether the directory reader populated this listing through
+    /// [`Listing::admit`] with an active extension prefilter.
+    #[cfg(unix)]
     #[inline]
-    pub(crate) fn has_exact_recursive_prefilter(&self) -> bool {
+    pub(crate) const fn is_admitted_by_reader(&self) -> bool {
         self.admitted
-            && self
-                .prefilter
-                .as_ref()
-                .is_some_and(|prefilter| prefilter.exact_recursive)
-    }
-
-    /// Whether the reader's prefilter already proved that this plain file
-    /// satisfies every include pattern of the root (exact `**/*.<ext>` shape),
-    /// leaving only ancestor visibility to check.
-    pub(crate) fn exact_admitted_by_reader(&self, entry: ListedEntry<'_>) -> bool {
-        self.has_exact_recursive_prefilter() && self.admitted_by_reader(entry)
     }
 
     /// Number of entries currently stored in this listing.
@@ -5749,12 +6127,7 @@ impl WalkStream {
             return self.error(WalkOperation::ReadDir, path, source, depth == 0);
         }
         frame.task.open = DirectoryOpen::default();
-        let dir_has_hidden = directory_has_hidden_component(
-            &self.walker,
-            frame.task.root,
-            path,
-            &frame.scratch.listing,
-        );
+        let dir_ctx = classify_directory_context(&self.walker, frame.task.root, path);
         while frame.next_entry < frame.scratch.listing.len() {
             if frame.next_entry.is_multiple_of(CANCELLATION_STRIDE) && self.check_cancellation() {
                 self.stopped = true;
@@ -5784,7 +6157,8 @@ impl WalkStream {
                     glob_bytes_scratch: &mut frame.scratch.glob_bytes,
                     ignore_scratch: &mut self.ignore_scratch,
                     extension_prefiltered: true,
-                    dir_has_hidden,
+                    dir_has_hidden: dir_ctx.dir_has_hidden,
+                    exact_recursive_dir: dir_ctx.exact_recursive_dir,
                 },
             );
             match action {
@@ -5942,8 +6316,8 @@ struct WalkState<'walker> {
     scratch: Vec<DirectoryScratch>,
     /// Reusable Gitignore evaluation scratch shared across all frames.
     ignore_scratch: gitignore::IgnoreScratch,
-    /// The path buffer the last dropped entry left behind. See [`own_path`].
-    spare: PathBuf,
+    /// Reusable entry allocation left behind by the last dropped visitor entry.
+    spare: EntrySpare,
     cancelled: bool,
 }
 
@@ -6107,6 +6481,7 @@ pub(crate) fn is_bare_drive(bytes: &[u8]) -> bool {
 /// and a `WalkEntry` owns its path, so one has to be built — but the buffer it
 /// is built in can be the one the previous skipped entry gave back, and then
 /// no allocator call happens at all.
+#[cfg(not(unix))]
 fn own_path(spare: &mut PathBuf, path: &Path) -> PathBuf {
     let mut owned = std::mem::take(spare);
     if owned.capacity() == 0 {
@@ -6128,7 +6503,7 @@ impl<'walker> WalkState<'walker> {
             errors: Vec::new(),
             scratch: Vec::new(),
             ignore_scratch: gitignore::IgnoreScratch::default(),
-            spare: PathBuf::new(),
+            spare: EntrySpare::default(),
             cancelled: false,
         }
     }
@@ -6142,7 +6517,7 @@ impl<'walker> WalkState<'walker> {
             errors: Vec::new(),
             scratch: Vec::new(),
             ignore_scratch: gitignore::IgnoreScratch::default(),
-            spare: PathBuf::new(),
+            spare: EntrySpare::default(),
             cancelled: false,
         }
     }
@@ -6157,7 +6532,7 @@ impl<'walker> WalkState<'walker> {
 
     /// Asks the visitor about one entry and keeps it if it said so.
     ///
-    /// A verdict that drops the entry hands its path buffer back, so the next
+    /// A verdict that drops the entry hands its allocation back, so the next
     /// entry is assembled in it rather than in a fresh allocation.
     fn emit(&mut self, path: &Path, emitted: EmittedEntry) {
         if self.visitor.is_none() {
@@ -6165,7 +6540,7 @@ impl<'walker> WalkState<'walker> {
             return;
         }
         let root = Arc::clone(&self.walker.roots[emitted.root].shared);
-        let entry = emitted.with_path(own_path(&mut self.spare, path), root);
+        let entry = self.spare.build_entry(path, root, emitted);
         self.emit_owned(entry);
     }
 
@@ -6188,21 +6563,15 @@ impl<'walker> WalkState<'walker> {
         match visitor(&entry) {
             Verdict::Keep => (Some(entry), true),
             Verdict::Skip => {
-                if let Some(path) = entry.take_owned_path() {
-                    self.spare = path;
-                }
+                self.spare.recycle(entry);
                 (None, true)
             }
             Verdict::Prune => {
-                if let Some(path) = entry.take_owned_path() {
-                    self.spare = path;
-                }
+                self.spare.recycle(entry);
                 (None, false)
             }
             Verdict::Stop => {
-                if let Some(path) = entry.take_owned_path() {
-                    self.spare = path;
-                }
+                self.spare.recycle(entry);
                 self.cancelled = true;
                 (None, false)
             }
@@ -6366,12 +6735,23 @@ impl<'walker> WalkState<'walker> {
             return result;
         }
         frame.task.open = DirectoryOpen::default();
-        let dir_has_hidden = directory_has_hidden_component(
-            self.walker,
-            frame.task.root,
-            path,
-            &frame.scratch.listing,
-        );
+        let dir_ctx = classify_directory_context(self.walker, frame.task.root, path);
+        #[cfg(unix)]
+        let fast_plain = if self.visitor.is_none() {
+            plain_file_fast_path(
+                self.walker,
+                frame.task.root,
+                depth + 1,
+                &frame.scratch.listing,
+                dir_ctx,
+            )
+        } else {
+            PlainFileFastPath::Disabled
+        };
+        #[cfg(unix)]
+        let dir_bytes = path.as_os_str().as_encoded_bytes();
+        #[cfg(unix)]
+        let needs_sep = needs_separator_before_name(dir_bytes);
         while frame.next_entry < frame.scratch.listing.len() {
             // A `Verdict::Stop` is this walk's own decision, already on a local
             // field, and is honoured on the very next entry. The caller's token
@@ -6388,6 +6768,28 @@ impl<'walker> WalkState<'walker> {
             let index = frame.next_entry;
             frame.next_entry += 1;
             let entry = frame.scratch.listing.entry(index);
+            #[cfg(unix)]
+            if !matches!(fast_plain, PlainFileFastPath::Disabled)
+                && !entry.is_dir()
+                && !entry.is_symlink()
+            {
+                let name_bytes = entry.name().as_encoded_bytes();
+                if name_bytes.first() != Some(&b'.') {
+                    if matches!(fast_plain, PlainFileFastPath::EmitAll)
+                        || self.walker.may_include_file(frame.task.root, name_bytes)
+                    {
+                        self.collector.push_plain_file(
+                            self.walker,
+                            frame.task.root,
+                            dir_bytes,
+                            needs_sep,
+                            name_bytes,
+                            depth + 1,
+                        );
+                    }
+                    continue;
+                }
+            }
             // Most entries of an extension-only query end here, before their
             // path is assembled.
             if rejected_by_extension(self.walker, frame.task.root, &frame.scratch.listing, entry) {
@@ -6408,7 +6810,8 @@ impl<'walker> WalkState<'walker> {
                     glob_bytes_scratch: &mut frame.scratch.glob_bytes,
                     ignore_scratch: &mut self.ignore_scratch,
                     extension_prefiltered: true,
-                    dir_has_hidden,
+                    dir_has_hidden: dir_ctx.dir_has_hidden,
+                    exact_recursive_dir: dir_ctx.exact_recursive_dir,
                 },
             );
             match action {
@@ -6431,8 +6834,7 @@ impl<'walker> WalkState<'walker> {
                 // the paused frame.
                 EntryAction::DescendAndEmit(entry, task) => {
                     let root = Arc::clone(&self.walker.roots[entry.root].shared);
-                    let entry =
-                        entry.with_path(own_path(&mut self.spare, &frame.scratch.path), root);
+                    let entry = self.spare.build_entry(&frame.scratch.path, root, entry);
                     reset_to_directory(&mut frame.scratch.path, path);
                     let (kept, descend) = self.decide(entry);
                     if !descend {
@@ -17773,12 +18175,45 @@ mod tests {
         assert_eq!(cloned.path(), entries[0].path());
         assert!(format!("{cloned:?}").contains("/alpha/dir-000/sub/file-00000.c"));
         assert_eq!(cloned.into_path(), expected[0].0);
+
+        // Exercise `push_plain_file` directly, including trailing-slash root
+        // (no separator needed) and depth overflow into the boxed owned path.
+        let mut plain_collector = super::EntryCollector::default();
+        plain_collector.push_plain_file(&walker, 0, b"/alpha", true, b"normal.c", 1);
+        plain_collector.push_plain_file(&walker, 0, b"/alpha/", false, b"trailing.c", 1);
+        plain_collector.push_plain_file(
+            &walker,
+            0,
+            b"/alpha",
+            true,
+            b"deep.c",
+            usize::from(u16::MAX) + 1,
+        );
+        let plain_entries = plain_collector.materialize(&walker);
+        assert_eq!(plain_entries.len(), 3);
+        assert_eq!(plain_entries[0].path(), Path::new("/alpha/normal.c"));
+        assert_eq!(plain_entries[0].depth(), 1);
+        assert!(!plain_entries[0].is_dir() && !plain_entries[0].is_symlink());
+        assert_eq!(plain_entries[1].path(), Path::new("/alpha/trailing.c"));
+        assert_eq!(plain_entries[2].path(), Path::new("/alpha/deep.c"));
+        assert_eq!(plain_entries[2].depth(), usize::from(u16::MAX) + 1);
     }
 
     #[test]
     fn exact_recursive_extension_fast_path_agrees_with_full_matcher() {
         let fixture = Fixture::new();
-        for dir in ["src", ".hidden", "a/.b", "dir.c"] {
+        for dir in [
+            "src",
+            ".hidden",
+            "a/.b",
+            "dir.c",
+            "homeassistant",
+            "homeassistant/components",
+            "homeassistant/.hidden",
+            "homeassistant_extra",
+            "packages/react/src",
+            "packages/react/.internal",
+        ] {
             fs::create_dir_all(fixture.root.join(dir)).expect("create directory");
         }
         for file in [
@@ -17787,11 +18222,21 @@ mod tests {
             "a.h",
             "a.cc",
             "a.C",
+            "setup.py",
             "src/x.h",
             "src/types.d.ts",
             ".hidden/a.c",
             "a/.b/c.c",
             "dir.c/nested.c",
+            "homeassistant/init.py",
+            "homeassistant/.secret.py",
+            "homeassistant/components/sensor.py",
+            "homeassistant/components/README.md",
+            "homeassistant/.hidden/nested.py",
+            "homeassistant_extra/other.py",
+            "packages/react/index.js",
+            "packages/react/src/app.tsx",
+            "packages/react/.internal/dev.ts",
         ] {
             fs::write(fixture.root.join(file), b"ok").expect("write file");
         }
@@ -17812,8 +18257,39 @@ mod tests {
                 false,
                 WildcardMode::ComponentScoped,
             ),
+            (
+                &["homeassistant/**/*.py"],
+                false,
+                false,
+                WildcardMode::ComponentScoped,
+            ),
+            (
+                &["homeassistant/**/*.py"],
+                true,
+                false,
+                WildcardMode::ComponentScoped,
+            ),
+            (
+                &["homeassistant/**/*.py"],
+                false,
+                true,
+                WildcardMode::ComponentScoped,
+            ),
+            (
+                &["packages/react/**/*.{js,ts,tsx}"],
+                false,
+                false,
+                WildcardMode::ComponentScoped,
+            ),
+            (
+                &["packages/react/**/*.{js,ts,tsx}"],
+                true,
+                false,
+                WildcardMode::ComponentScoped,
+            ),
             (&["**/*.d.ts"], false, false, WildcardMode::ComponentScoped),
             (&["**/*.c/"], false, false, WildcardMode::ComponentScoped),
+            (&[], false, false, WildcardMode::ComponentScoped),
         ];
         for &(includes, match_hidden, case_insensitive, mode) in cases {
             for threads in [1, 4] {
@@ -17861,6 +18337,9 @@ mod tests {
                     .entries()
                     .iter()
                     .filter(|entry| {
+                        if compiled.is_empty() {
+                            return true;
+                        }
                         let rel = entry.relative_path().as_os_str().as_encoded_bytes();
                         compiled.iter().any(|(pattern, dirs_only)| {
                             if *dirs_only {

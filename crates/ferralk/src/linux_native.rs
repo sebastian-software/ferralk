@@ -12,6 +12,7 @@ use std::{
     ffi::{CStr, CString, OsStr, c_int, c_long, c_void},
     fs::{File, OpenOptions},
     io,
+    mem::MaybeUninit,
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, OpenOptionsExt},
@@ -19,7 +20,7 @@ use std::{
     },
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
@@ -29,7 +30,7 @@ use std::fs;
 #[cfg(test)]
 use std::path::PathBuf;
 #[cfg(test)]
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
 use super::{DirectoryIdentity, Listing, defer_entry_stat_error};
 
@@ -262,8 +263,55 @@ impl Drop for RetainedDirectory {
     }
 }
 
+/// Upper bound on warm 64 KiB `getdents64` buffers retained between walks.
+///
+/// Scoped helper threads exit at the end of every parallel walk. Returning
+/// their thread-local buffers here lets the next walk's helper threads reuse
+/// already-faulted memory instead of allocating, zero-initializing, faulting,
+/// and freeing 64 KiB per helper on every walk.
+const MAX_POOLED_DIRECTORY_BUFFERS: usize = 16;
+
+static DIRECTORY_BUFFER_POOL: Mutex<Vec<Box<[MaybeUninit<u8>]>>> = Mutex::new(Vec::new());
+
+struct PooledDirectoryBuffer {
+    buffer: Option<Box<[MaybeUninit<u8>]>>,
+}
+
+impl PooledDirectoryBuffer {
+    fn acquire() -> Self {
+        let pooled = DIRECTORY_BUFFER_POOL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop();
+        let buffer = pooled.unwrap_or_else(|| Box::<[u8]>::new_uninit_slice(BUFFER_SIZE));
+        Self {
+            buffer: Some(buffer),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [MaybeUninit<u8>] {
+        self.buffer
+            .as_deref_mut()
+            .expect("pooled directory buffer stays live until thread exit")
+    }
+}
+
+impl Drop for PooledDirectoryBuffer {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else {
+            return;
+        };
+        if let Ok(mut pool) = DIRECTORY_BUFFER_POOL.lock()
+            && pool.len() < MAX_POOLED_DIRECTORY_BUFFERS
+        {
+            pool.push(buffer);
+        }
+    }
+}
+
 std::thread_local! {
-    static DIRECTORY_BUFFER: RefCell<Box<[u8; BUFFER_SIZE]>> = RefCell::new(Box::new([0; BUFFER_SIZE]));
+    static DIRECTORY_BUFFER: RefCell<PooledDirectoryBuffer> =
+        RefCell::new(PooledDirectoryBuffer::acquire());
 }
 
 #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
@@ -294,7 +342,7 @@ pub(super) fn read_directory(
             path,
             relative,
             refuse_final_symlink,
-            &mut buffer[..],
+            buffer.as_mut_slice(),
             listing,
             read_directory_from_open_directory,
         )
@@ -471,9 +519,14 @@ fn read_open_directory_with_portable_fallback(
     path: &Path,
     relative: Option<&RelativeDirectoryOpen>,
     refuse_final_symlink: bool,
-    buffer: &mut [u8],
+    buffer: &mut [MaybeUninit<u8>],
     listing: &mut Listing,
-    native: impl FnOnce(&File, &Path, &mut [u8], &mut Listing) -> Result<(), NativeDirectoryReadError>,
+    native: impl FnOnce(
+        &File,
+        &Path,
+        &mut [MaybeUninit<u8>],
+        &mut Listing,
+    ) -> Result<(), NativeDirectoryReadError>,
 ) -> io::Result<bool> {
     let directory = open_scheduled_directory(path, relative, refuse_final_symlink)?;
     match native(&directory, path, buffer, listing) {
@@ -502,7 +555,7 @@ fn read_open_directory_with_portable_fallback(
 fn read_directory_from_open_directory(
     directory: &File,
     path: &Path,
-    buffer: &mut [u8],
+    buffer: &mut [MaybeUninit<u8>],
     listing: &mut Listing,
 ) -> Result<(), NativeDirectoryReadError> {
     read_directory_from_open_directory_with_read_batch(directory, path, buffer, listing, read_batch)
@@ -516,9 +569,9 @@ fn read_directory_from_open_directory(
 fn read_directory_from_open_directory_with_read_batch(
     directory: &File,
     path: &Path,
-    buffer: &mut [u8],
+    buffer: &mut [MaybeUninit<u8>],
     listing: &mut Listing,
-    mut next_batch: impl FnMut(&File, &mut [u8]) -> Result<usize, ReadBatchError>,
+    mut next_batch: impl FnMut(&File, &mut [MaybeUninit<u8>]) -> Result<usize, ReadBatchError>,
 ) -> Result<(), NativeDirectoryReadError> {
     let mut primed = false;
     listing.clear();
@@ -552,7 +605,15 @@ fn read_directory_from_open_directory_with_read_batch(
         if byte_count == 0 {
             return Ok(());
         }
-        parse_records_from_open_directory(directory, path, &buffer[..byte_count], listing)?;
+        if byte_count > buffer.len() {
+            return Err(NativeDirectoryReadError::Io(malformed_record()));
+        }
+        // SAFETY: `next_batch` initialized `buffer[..byte_count]` (for the
+        // production `getdents64` syscall, the kernel fills the prefix it
+        // reports) and we verified `byte_count <= buffer.len()` above.
+        let initialized =
+            unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_count) };
+        parse_records_from_open_directory(directory, path, initialized, listing)?;
         primed = true;
     }
 }
@@ -732,7 +793,7 @@ pub(super) fn read_directory_with_unknown_types_for_test(
     Ok(())
 }
 
-fn read_batch(directory: &File, buffer: &mut [u8]) -> Result<usize, ReadBatchError> {
+fn read_batch(directory: &File, buffer: &mut [MaybeUninit<u8>]) -> Result<usize, ReadBatchError> {
     #[cfg(any(
         all(target_arch = "x86_64", target_pointer_width = "64"),
         target_arch = "aarch64",
@@ -1004,6 +1065,7 @@ mod tests {
     use std::{
         ffi::OsStr,
         fs,
+        mem::MaybeUninit,
         os::unix::{
             fs::symlink,
             io::{AsRawFd, FromRawFd},
@@ -1017,9 +1079,10 @@ mod tests {
 
     use super::{
         BUFFER_SIZE, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_REG, DT_SOCK, Listing, NAME_OFFSET,
-        NativeDirectoryReadError, ReadBatchError, RelativeDirectoryOpen, RetainedDirectory,
-        TYPE_OFFSET, entry_kind, for_each_record, force_unsupported_latch_for_test,
-        forced_unsupported_root_for_test, name_length_and_separator, open_directory, parse_records,
+        NativeDirectoryReadError, PooledDirectoryBuffer, ReadBatchError, RelativeDirectoryOpen,
+        RetainedDirectory, TYPE_OFFSET, entry_kind, for_each_record,
+        force_unsupported_latch_for_test, forced_unsupported_root_for_test,
+        name_length_and_separator, open_directory, parse_records,
         parse_records_from_open_directory, read_directory,
         read_directory_from_open_directory_with_read_batch,
         read_open_directory_with_portable_fallback, read_portable_directory_from_open_file,
@@ -1293,7 +1356,7 @@ mod tests {
         fs::create_dir_all(&target).expect("create swapped target");
         fs::write(target.join("escaped"), b"fixture").expect("write target entry");
 
-        let mut buffer = vec![0_u8; BUFFER_SIZE];
+        let mut buffer = vec![MaybeUninit::<u8>::uninit(); BUFFER_SIZE];
         let mut listing = Listing::default();
         let used_portable_fallback = read_open_directory_with_portable_fallback(
             &descendant,
@@ -1329,7 +1392,7 @@ mod tests {
         let root = fixture_root("capability-classification");
         fs::create_dir_all(&root).expect("create fixture directory");
         fs::write(root.join("portable-entry"), b"fixture").expect("write portable marker");
-        let mut buffer = vec![0_u8; BUFFER_SIZE];
+        let mut buffer = vec![MaybeUninit::<u8>::uninit(); BUFFER_SIZE];
 
         let mut listing = Listing::default();
         let used_portable_fallback = read_open_directory_with_portable_fallback(
@@ -1401,7 +1464,9 @@ mod tests {
                     |_, buffer| {
                         calls += 1;
                         if calls == 1 {
-                            buffer[..records.len()].copy_from_slice(&records);
+                            for (dst, &src) in buffer.iter_mut().zip(&records) {
+                                dst.write(src);
+                            }
                             Ok(records.len())
                         } else {
                             Err(ReadBatchError::Io(std::io::Error::from_raw_os_error(
@@ -1504,7 +1569,7 @@ mod tests {
             "the native default selects what the portable backend selects"
         );
 
-        let mut buffer = vec![0_u8; BUFFER_SIZE];
+        let mut buffer = vec![MaybeUninit::<u8>::uninit(); BUFFER_SIZE];
         let mut listing = Listing::default();
         let used_portable_fallback = read_open_directory_with_portable_fallback(
             &root,
@@ -1958,5 +2023,24 @@ mod tests {
         );
 
         fs::remove_dir_all(root).expect("remove leaf-retention fixture");
+    }
+
+    #[test]
+    fn pooled_directory_buffer_caps_retained_buffers() {
+        let held: Vec<_> = (0..super::MAX_POOLED_DIRECTORY_BUFFERS + 2)
+            .map(|_| PooledDirectoryBuffer::acquire())
+            .collect();
+        for mut buf in held {
+            assert_eq!(buf.as_mut_slice().len(), BUFFER_SIZE);
+        }
+        let retained = super::DIRECTORY_BUFFER_POOL
+            .lock()
+            .expect("pool lock")
+            .len();
+        assert!(
+            (1..=super::MAX_POOLED_DIRECTORY_BUFFERS).contains(&retained),
+            "pool retained {retained} buffers outside 1..={}",
+            super::MAX_POOLED_DIRECTORY_BUFFERS
+        );
     }
 }

@@ -25,7 +25,7 @@ use std::{
 use super::glob_bytes;
 use super::{
     AncestorChain, DirectoryBackend, DirectoryOpen, ListedEntry, Listing, SharedRoot, WalkEntry,
-    WalkOperation, Walker, WildcardMode,
+    WalkOperation, Walker,
     gitignore::{IgnoreReadError, IgnoreScope, IgnoreScratch},
     should_skip_git_directory,
 };
@@ -137,6 +137,9 @@ pub(crate) struct TraversalContext<'a> {
     /// hidden component (leading `.`). Computed once per directory instead of
     /// rescanning the full path for every entry.
     pub(crate) dir_has_hidden: bool,
+    /// Whether this directory lies inside the single literal prefix of an exact
+    /// `[<prefix>/]**/*.<ext>` include set under `WildcardMode::ComponentScoped`.
+    pub(crate) exact_recursive_dir: bool,
 }
 
 /// Whether `entry` is a file that no include's extension can accept.
@@ -448,8 +451,8 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
     } else {
         matches_kind_filter(walker, Some(is_dir))
             && if !is_dir
-                && walker.wildcard_mode == WildcardMode::ComponentScoped
-                && context.listing.exact_admitted_by_reader(entry)
+                && context.exact_recursive_dir
+                && context.listing.admitted_by_reader(entry)
             {
                 walker.match_hidden || !context.dir_has_hidden
             } else {
