@@ -23,6 +23,7 @@ use super::{
     check_directory_entry,
     classify::{
         DirectoryTask, EmittedEntry, EntryAction, RootTask, TraversalContext, classify_entry,
+        rejected_by_extension,
     },
     own_path,
     parallel_stream::{StreamControl, StreamMessage, StreamSink},
@@ -985,6 +986,9 @@ fn prepare_directory(
             return None;
         }
     };
+    worker
+        .listing
+        .set_prefilter(&shared.walker.roots[root].file_filter);
     if let Err(source) = shared.backend.read_scheduled_directory(
         &path,
         &open,
@@ -1000,10 +1004,9 @@ fn prepare_directory(
     // capped, nothing reads `work_seen` anymore, so skip the atomic RMW to
     // avoid cross-core contention.
     if !shared.helpers_capped.load(Ordering::Relaxed) {
-        shared.work_seen.fetch_add(
-            worker.listing.entries().len() + DIRECTORY_WEIGHT,
-            Ordering::AcqRel,
-        );
+        shared
+            .work_seen
+            .fetch_add(worker.listing.listed() + DIRECTORY_WEIGHT, Ordering::AcqRel);
     }
     // The directory's own ignore files join the chain here. Every directory is
     // processed once, so every ignore file is read once, whatever the worker
@@ -1102,6 +1105,16 @@ fn walk_directory(
                 return;
             }
         }
+        // Most entries of an extension-only query end here, before their
+        // path is assembled.
+        if rejected_by_extension(
+            &shared.walker,
+            root,
+            &worker.listing,
+            &worker.listing.entries()[index],
+        ) {
+            continue;
+        }
         // The entry's path exists only for as long as it is being decided
         // about; anything that outlives that copies it out.
         push_entry_name(&mut worker.path, worker.listing.entries()[index].name());
@@ -1118,6 +1131,7 @@ fn walk_directory(
                 listing: &worker.listing,
                 glob_bytes_scratch: &mut worker.glob_bytes,
                 ignore_scratch: &mut worker.ignore_scratch,
+                extension_prefiltered: true,
             },
         );
         let should_continue = act(shared, worker, action);

@@ -9,7 +9,7 @@
 
 use std::{
     cell::RefCell,
-    ffi::{CStr, CString, OsStr, OsString, c_int, c_long, c_void},
+    ffi::{CStr, CString, OsStr, c_int, c_long, c_void},
     fs::{File, OpenOptions},
     io,
     os::unix::{
@@ -180,12 +180,18 @@ fn retention_under_pressure() -> bool {
         >= super::retention_release_threshold(retained_directory_limit())
 }
 
-/// Parent capability and basename retained by a queued child directory.
+/// Parent capability retained by a queued child directory.
+///
+/// The child's name is not stored: the task's path was assembled by appending
+/// it to the parent, so it is that path's final component. Keeping a second
+/// copy cost one allocation per queued directory.
 #[derive(Debug, Clone)]
 pub(super) struct RelativeDirectoryOpen {
     pub(super) parent: Arc<RetainedDirectory>,
-    pub(super) name: OsString,
 }
+
+/// Longest name a Linux directory entry can have (`NAME_MAX`).
+const NAME_MAX: usize = 255;
 
 #[derive(Debug)]
 enum RetentionPermit {
@@ -378,7 +384,21 @@ fn open_scheduled_directory(
     let Some(relative) = relative else {
         return open_directory(path, refuse_final_symlink);
     };
-    let name = CString::new(relative.name.as_bytes())
+    // The final component, NUL-terminated in a stack buffer rather than a
+    // `CString` per directory. A name never holds a separator or a NUL, and a
+    // listing never yields one longer than `NAME_MAX`.
+    let path_bytes = path.as_os_str().as_bytes();
+    let name =
+        memchr::memrchr(b'/', path_bytes).map_or(path_bytes, |slash| &path_bytes[slash + 1..]);
+    if name.is_empty() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    if name.len() > NAME_MAX {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    let mut name_buffer = [0_u8; NAME_MAX + 1];
+    name_buffer[..name.len()].copy_from_slice(name);
+    let name = CStr::from_bytes_with_nul(&name_buffer[..=name.len()])
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let flags = libc::O_RDONLY
         | libc::O_CLOEXEC
@@ -476,6 +496,13 @@ fn read_directory_from_open_directory_with_read_batch(
             }
             Err(ReadBatchError::Io(error)) => return Err(NativeDirectoryReadError::Io(error)),
         };
+        // Only an empty batch ends the directory. A short batch does not, even
+        // on local filesystems that fill the buffer greedily: the kernel's
+        // `filldir64` also stops a batch early when a signal is pending for the
+        // reading thread (`if (prev_reclen && signal_pending(current))`), and
+        // a library cannot rule that out on its caller's thread. Taking a short
+        // read as EOF would save one call per directory and silently drop the
+        // rest of the listing whenever a signal arrives mid-read.
         if byte_count == 0 {
             return Ok(());
         }
@@ -592,7 +619,10 @@ impl Drop for DirectoryStream {
     }
 }
 
-/// Resolves a `DT_UNKNOWN` entry relative to the protected descriptor.
+/// Classifies one record by its `d_type`, resolving `DT_UNKNOWN` relative to
+/// the protected descriptor. The known types are inlined into the record
+/// loop; only the stat stays out of line.
+#[inline]
 fn descriptor_entry_kind(
     directory: c_int,
     name: &OsStr,
@@ -602,31 +632,34 @@ fn descriptor_entry_kind(
         DT_DIR => Ok(Some((true, false))),
         DT_REG | DT_FIFO | DT_CHR | DT_BLK | DT_SOCK => Ok(Some((false, false))),
         DT_LNK => Ok(Some((false, true))),
-        _ => {
-            let name = CString::new(name.as_bytes()).map_err(|_| malformed_record())?;
-            // SAFETY: output storage is valid, `directory` is held live by
-            // `DirectoryStream`, and `name` is NUL-terminated for this call.
-            let mut metadata = unsafe { std::mem::zeroed::<libc::stat>() };
-            let result = unsafe {
-                libc::fstatat(
-                    directory,
-                    name.as_ptr(),
-                    &mut metadata,
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            };
-            if result != 0 {
-                let error = io::Error::last_os_error();
-                return if is_vanished_entry(&error) {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
-            let kind = metadata.st_mode & libc::S_IFMT;
-            Ok(Some((kind == libc::S_IFDIR, kind == libc::S_IFLNK)))
-        }
+        _ => stat_entry_kind(directory, name),
     }
+}
+
+#[cold]
+fn stat_entry_kind(directory: c_int, name: &OsStr) -> io::Result<Option<(bool, bool)>> {
+    let name = CString::new(name.as_bytes()).map_err(|_| malformed_record())?;
+    // SAFETY: output storage is valid, `directory` is held live by
+    // `DirectoryStream`, and `name` is NUL-terminated for this call.
+    let mut metadata = unsafe { std::mem::zeroed::<libc::stat>() };
+    let result = unsafe {
+        libc::fstatat(
+            directory,
+            name.as_ptr(),
+            &mut metadata,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        return if is_vanished_entry(&error) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    let kind = metadata.st_mode & libc::S_IFMT;
+    Ok(Some((kind == libc::S_IFDIR, kind == libc::S_IFLNK)))
 }
 
 /// Builds a real directory listing while forcing every entry through the
@@ -726,12 +759,13 @@ fn parse_records_with_entry_kind(
     listing: &mut Listing,
     mut classify: impl FnMut(&Path, &OsStr, u8) -> io::Result<Option<(bool, bool)>>,
 ) -> io::Result<()> {
+    listing.admit_entries();
     for_each_record(records, |name, directory_type| {
         let name = OsStr::from_bytes(name);
         // An entry that vanished between the read and its stat costs that one
         // entry; the rest of the listing is still valid and is returned.
         match classify(directory, name, directory_type) {
-            Ok(Some((is_dir, is_symlink))) => listing.push(name, is_dir, is_symlink),
+            Ok(Some((is_dir, is_symlink))) => listing.admit(name, is_dir, is_symlink),
             Ok(None) => {}
             Err(error) => defer_entry_stat_error(listing, directory.join(name), error)?,
         }
@@ -771,7 +805,12 @@ fn for_each_record(
         // the end of the record, so a valid terminating NUL may be its final
         // byte. Search the entire name-and-padding region.
         let name_and_padding = &record[NAME_OFFSET..record_length];
-        let Some((name_length, has_separator)) = name_length_and_separator(name_and_padding) else {
+        let scanned = if record_length.is_multiple_of(8) {
+            record_name_length_and_separator(&record[..record_length])
+        } else {
+            name_length_and_separator(name_and_padding)
+        };
+        let Some((name_length, has_separator)) = scanned else {
             return Err(malformed_record());
         };
         let name = &name_and_padding[..name_length];
@@ -789,25 +828,82 @@ fn for_each_record(
     Ok(())
 }
 
+/// [`name_length_and_separator`] for a whole record whose length is a
+/// multiple of eight, as the kernel writes every one.
+///
+/// The name starts at byte 19, three bytes into the record's third word, and
+/// the record ends on a word boundary, so whole words from byte 16 cover the
+/// name and its padding with no byte loop for a tail. The three header bytes
+/// in the first word are set to `0xff`, which is neither a terminator nor a
+/// separator.
+fn record_name_length_and_separator(record: &[u8]) -> Option<(usize, bool)> {
+    const HEADER_BYTES: u64 = 0x00ff_ffff;
+    let (words, rest) = record.get(RECORD_LENGTH_OFFSET..)?.as_chunks::<8>();
+    debug_assert!(rest.is_empty(), "the record length is a multiple of eight");
+    let mut has_separator = false;
+    for (index, &word) in words.iter().enumerate() {
+        let mut word = u64::from_le_bytes(word);
+        if index == 0 {
+            word |= HEADER_BYTES;
+        }
+        let terminators = zero_bytes(word);
+        let separators = zero_bytes(word ^ SEPARATORS);
+        if terminators != 0 {
+            let lowest = terminators.trailing_zeros();
+            has_separator |= separators & ((1_u64 << lowest) - 1) != 0;
+            let in_words = index * 8 + (lowest / 8) as usize;
+            return Some((
+                in_words - (NAME_OFFSET - RECORD_LENGTH_OFFSET),
+                has_separator,
+            ));
+        }
+        has_separator |= separators != 0;
+    }
+    None
+}
+
+const SEPARATORS: u64 = u64::from_ne_bytes([b'/'; 8]);
+
+/// The classic "has a zero byte" word test: the high bit of every zero byte
+/// is set, and possibly of bytes above the lowest zero byte, never below it.
+const fn zero_bytes(word: u64) -> u64 {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGH_BITS: u64 = u64::from_ne_bytes([0x80; 8]);
+    word.wrapping_sub(ONES) & !word & HIGH_BITS
+}
+
 /// Length of the NUL-terminated name at the start of `bytes`, and whether a
 /// separator occurs before the terminator; `None` without a terminator.
 ///
 /// This runs for every entry of every directory the walk reads, and a name is
-/// short: the vectorised search's entry sequence costs more than the bytes it
-/// would save, and it had to run twice, once for each byte. One pass answers
-/// both questions. A region longer than one SIMD block, a name of about thirty
-/// bytes or more, is where the vectorised search starts to pay, so it keeps
-/// that case.
+/// short: a vectorised search's entry sequence costs more than the bytes it
+/// would save, and a byte loop spent about 85 instructions per entry here.
+/// Both questions are answered eight bytes at a time instead, with the
+/// classic "has a zero byte" word test applied to the word itself (the NUL)
+/// and to the word XOR `'/'` (the separator). That test can flag a byte above
+/// a genuine match, never below one, so the lowest flagged byte is exact and
+/// a separator counts only when its flag lies below the terminator's.
 fn name_length_and_separator(bytes: &[u8]) -> Option<(usize, bool)> {
-    const SCALAR_CEILING: usize = 32;
-    if bytes.len() > SCALAR_CEILING {
-        let length = memchr::memchr(0, bytes)?;
-        return Some((length, memchr::memchr(b'/', &bytes[..length]).is_some()));
-    }
     let mut has_separator = false;
-    for (index, &byte) in bytes.iter().enumerate() {
+    let (words, remainder) = bytes.as_chunks::<8>();
+    let mut start = 0;
+    for &word in words {
+        let word = u64::from_le_bytes(word);
+        let terminators = zero_bytes(word);
+        let separators = zero_bytes(word ^ SEPARATORS);
+        if terminators != 0 {
+            let lowest = terminators.trailing_zeros();
+            // Only flags of bytes below the terminator count; `lowest` is the
+            // high bit of the terminator's byte, so this keeps every lower byte.
+            has_separator |= separators & ((1_u64 << lowest) - 1) != 0;
+            return Some((start + (lowest / 8) as usize, has_separator));
+        }
+        has_separator |= separators != 0;
+        start += 8;
+    }
+    for (index, &byte) in remainder.iter().enumerate() {
         match byte {
-            0 => return Some((index, has_separator)),
+            0 => return Some((start + index, has_separator)),
             b'/' => has_separator = true,
             _ => {}
         }
@@ -860,7 +956,7 @@ fn malformed_record() -> io::Error {
 #[cfg(test)]
 mod tests {
     use std::{
-        ffi::{OsStr, OsString},
+        ffi::OsStr,
         fs,
         os::unix::{
             fs::symlink,
@@ -877,11 +973,11 @@ mod tests {
         BUFFER_SIZE, DT_BLK, DT_CHR, DT_DIR, DT_FIFO, DT_REG, DT_SOCK, Listing, NAME_OFFSET,
         NativeDirectoryReadError, ReadBatchError, RelativeDirectoryOpen, RetainedDirectory,
         TYPE_OFFSET, entry_kind, for_each_record, force_unsupported_latch_for_test,
-        forced_unsupported_root_for_test, open_directory, parse_records,
+        forced_unsupported_root_for_test, name_length_and_separator, open_directory, parse_records,
         parse_records_from_open_directory, read_directory,
         read_directory_from_open_directory_with_read_batch,
         read_open_directory_with_portable_fallback, read_portable_directory_from_open_file,
-        unsupported_is_latched_for,
+        record_name_length_and_separator, unsupported_is_latched_for,
     };
 
     static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
@@ -1080,7 +1176,6 @@ mod tests {
                 open_directory(&parent, false).expect("open original parent"),
             )
             .expect("the test retains one descriptor"),
-            name: OsString::from("child"),
         };
         fs::rename(&parent, &moved).expect("move the opened parent");
         fs::create_dir_all(parent.join("child")).expect("create replacement child");
@@ -1645,5 +1740,59 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// The word-at-a-time scan against a byte loop, on every placement of a
+    /// terminator and a separator in regions of up to 40 bytes, with filler
+    /// bytes chosen to trip a naive zero-byte test: 0x01 (borrow), 0x2e and
+    /// 0x30 (neighbours of the separator), and 0x80/0xff (high bits).
+    #[test]
+    fn word_scan_agrees_with_a_byte_loop() {
+        fn reference(bytes: &[u8]) -> Option<(usize, bool)> {
+            let length = bytes.iter().position(|&byte| byte == 0)?;
+            Some((length, bytes[..length].contains(&b'/')))
+        }
+        for filler in [b'a', 0x01, 0x2e, 0x30, 0x80, 0xff] {
+            for length in 0..=40 {
+                let base = vec![filler; length];
+                assert_eq!(name_length_and_separator(&base), reference(&base));
+                for terminator in 0..length {
+                    let mut bytes = base.clone();
+                    bytes[terminator] = 0;
+                    assert_eq!(name_length_and_separator(&bytes), reference(&bytes));
+                    for separator in 0..length {
+                        if separator == terminator {
+                            continue;
+                        }
+                        let mut bytes = bytes.clone();
+                        bytes[separator] = b'/';
+                        assert_eq!(
+                            name_length_and_separator(&bytes),
+                            reference(&bytes),
+                            "filler {filler:#04x}, terminator {terminator}, separator {separator}"
+                        );
+                        // The whole-record scanner reads the same region
+                        // through a record of that size.
+                        if (NAME_OFFSET + length).is_multiple_of(8) {
+                            let mut record = vec![0x5a_u8; NAME_OFFSET];
+                            record.extend_from_slice(&bytes);
+                            assert_eq!(
+                                record_name_length_and_separator(&record),
+                                reference(&bytes),
+                                "record of {} bytes",
+                                record.len()
+                            );
+                        }
+                        // A second terminator right after the first must not
+                        // move the answer.
+                        if terminator + 1 < length && terminator + 1 != separator {
+                            let mut bytes = bytes.clone();
+                            bytes[terminator + 1] = 0;
+                            assert_eq!(name_length_and_separator(&bytes), reference(&bytes));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

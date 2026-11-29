@@ -129,6 +129,31 @@ pub(crate) struct TraversalContext<'a> {
     /// Reusable ignore evaluation buffers (discovery spelling, NFC
     /// precomposition, and ASCII case folding).
     pub(crate) ignore_scratch: &'a mut IgnoreScratch,
+    /// The frontend already ran [`rejected_by_extension`] on this entry.
+    pub(crate) extension_prefiltered: bool,
+}
+
+/// Whether `entry` is a file that no include's extension can accept.
+///
+/// A file's extension is the end of its name, so this needs neither the
+/// entry's path nor any other filter: every other check could only skip such
+/// a file too, and none of them has a side effect. The frontends ask before
+/// they assemble the entry's path, which most entries of an extension-only
+/// query never need. A followed link is not known to be a file until it is
+/// resolved, so it is left to [`classify_entry`].
+///
+/// A reader that already applied the root's filter to `listing` answered the
+/// question for every plain file it kept, so those are not asked twice.
+pub(crate) fn rejected_by_extension(
+    walker: &Walker,
+    root: usize,
+    listing: &Listing,
+    entry: &ListedEntry,
+) -> bool {
+    !entry.is_dir()
+        && !(entry.is_symlink() && walker.options.follow_symlinks)
+        && !listing.admitted_by_reader(entry)
+        && !walker.may_include_file(root, entry.name().as_encoded_bytes())
 }
 
 /// A filesystem call that failed while classifying one entry.
@@ -253,13 +278,19 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
     let bytes = normalized_bytes.as_ref();
     #[cfg(windows)]
     let bytes = &glob_bytes_scratch[plan.relative_start.min(glob_bytes_scratch.len())..];
+    let followed_link = entry.is_symlink() && walker.options.follow_symlinks;
+    if !context.extension_prefiltered
+        && rejected_by_extension(walker, context.root, context.listing, entry)
+    {
+        return EntryAction::Skip;
+    }
     if walker.options.skip_hidden && has_hidden_component(bytes) {
         return EntryAction::Skip;
     }
     if should_skip_git_directory(walker, entry.name()) {
         return EntryAction::Skip;
     }
-    if entry.is_symlink() && walker.options.follow_symlinks {
+    if followed_link {
         // A path-only rule can reject a link without observing its target, as
         // it did before follow mode resolved directory links. Preserve that
         // shortcut: an excluded dangling link is not a metadata error. Rules
@@ -331,7 +362,7 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
     if git_ignored && !is_dir {
         return EntryAction::Skip;
     }
-    if !is_dir && !walker.may_include_file(context.root, bytes) {
+    if !is_dir && followed_link && !walker.may_include_file(context.root, bytes) {
         return EntryAction::Skip;
     }
 
