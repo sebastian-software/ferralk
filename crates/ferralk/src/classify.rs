@@ -25,9 +25,9 @@ use std::{
 use super::glob_bytes;
 use super::{
     AncestorChain, DirectoryBackend, DirectoryOpen, ListedEntry, Listing, SharedRoot, WalkEntry,
-    WalkOperation, Walker,
+    WalkOperation, Walker, WildcardMode,
     gitignore::{IgnoreReadError, IgnoreScope, IgnoreScratch},
-    has_hidden_component, should_skip_git_directory,
+    should_skip_git_directory,
 };
 
 /// What a frontend has to do with one directory entry.
@@ -64,22 +64,24 @@ pub(crate) struct EmittedEntry {
     /// by value from `classify_entry` for every entry the walk classifies -
     /// including the ones it drops.
     pub(crate) metadata: Option<Box<fs::Metadata>>,
-    /// The root this entry was found under, shared with every other entry from
-    /// the same root rather than copied per entry.
-    pub(crate) root: Arc<SharedRoot>,
+    /// Index of the walk root this entry was found under. Keeping the plain
+    /// index here avoids cloning the shared `Arc<SharedRoot>` on every match
+    /// when a collecting frontend stores entries in per-worker chunks.
+    pub(crate) root: usize,
 }
 
 impl EmittedEntry {
-    /// Completes the entry with the path the frontend materialized for it.
-    pub(crate) fn with_path(self, path: PathBuf) -> WalkEntry {
-        WalkEntry {
+    /// Completes the entry with the path and shared root the frontend
+    /// materialized for it.
+    pub(crate) fn with_path(self, path: PathBuf, root: Arc<SharedRoot>) -> WalkEntry {
+        WalkEntry::from_owned(
             path,
-            root: self.root,
-            is_dir: self.is_dir,
-            is_symlink: self.is_symlink,
-            depth: self.depth,
-            metadata: self.metadata,
-        }
+            root,
+            self.is_dir,
+            self.is_symlink,
+            self.depth,
+            self.metadata,
+        )
     }
 }
 
@@ -131,6 +133,10 @@ pub(crate) struct TraversalContext<'a> {
     pub(crate) ignore_scratch: &'a mut IgnoreScratch,
     /// The frontend already ran [`rejected_by_extension`] on this entry.
     pub(crate) extension_prefiltered: bool,
+    /// Whether the parent directory's root-relative path already contains a
+    /// hidden component (leading `.`). Computed once per directory instead of
+    /// rescanning the full path for every entry.
+    pub(crate) dir_has_hidden: bool,
 }
 
 /// Whether `entry` is a file that no include's extension can accept.
@@ -148,7 +154,7 @@ pub(crate) fn rejected_by_extension(
     walker: &Walker,
     root: usize,
     listing: &Listing,
-    entry: &ListedEntry,
+    entry: ListedEntry<'_>,
 ) -> bool {
     !entry.is_dir()
         && !(entry.is_symlink() && walker.options.follow_symlinks)
@@ -245,7 +251,7 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
     walker: &Walker,
     backend: &B,
     path: &Path,
-    entry: &ListedEntry,
+    entry: ListedEntry<'_>,
     ignores: &IgnoreScope,
     directory_depth: usize,
     context: TraversalContext<'_>,
@@ -284,7 +290,9 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
     {
         return EntryAction::Skip;
     }
-    if walker.options.skip_hidden && has_hidden_component(bytes) {
+    if walker.options.skip_hidden
+        && (context.dir_has_hidden || entry.name().as_encoded_bytes().first() == Some(&b'.'))
+    {
         return EntryAction::Skip;
     }
     if should_skip_git_directory(walker, entry.name()) {
@@ -439,7 +447,14 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
         }
     } else {
         matches_kind_filter(walker, Some(is_dir))
-            && matches_includes(walker, context.root, is_dir, bytes)
+            && if !is_dir
+                && walker.wildcard_mode == WildcardMode::ComponentScoped
+                && context.listing.exact_admitted_by_reader(entry)
+            {
+                walker.match_hidden || !context.dir_has_hidden
+            } else {
+                matches_includes(walker, context.root, is_dir, bytes)
+            }
     };
 
     // The rules a subtree inherits travel with it, so the frontends never
@@ -492,7 +507,7 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
         is_symlink: entry.is_symlink(),
         depth,
         metadata,
-        root: Arc::clone(&plan.shared),
+        root: context.root,
     };
     if descend {
         EntryAction::DescendAndEmit(emitted, task())

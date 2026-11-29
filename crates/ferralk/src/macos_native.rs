@@ -779,7 +779,9 @@ fn read_open_directory_with_portable_fallback(
     let directory = open_scheduled_directory(path, relative, refuse_final_symlink)?;
     match native(&directory, path, buffer, listing) {
         Ok(()) => {
-            listing.native_directory = RetainedDirectory::retain(directory).ok();
+            if listing.has_directories() {
+                listing.native_directory = RetainedDirectory::retain(directory).ok();
+            }
             Ok(false)
         }
         Err(NativeDirectoryReadError::CapabilityUnavailable(_)) => {
@@ -1946,7 +1948,7 @@ mod tests {
         if walker.options.sort {
             state
                 .entries
-                .sort_by(|left, right| left.path.cmp(&right.path));
+                .sort_by(|left, right| left.path().cmp(right.path()));
         }
         (state.entries, state.errors)
     }

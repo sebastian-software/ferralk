@@ -1002,17 +1002,290 @@ impl fmt::Debug for SharedRoot {
     }
 }
 
+/// Path byte chunk shared by collected entries from one walk root on Unix.
+///
+/// Kept below glibc's default 128 KiB `M_MMAP_THRESHOLD` so freed chunks stay
+/// in the allocator's arena and are reused on subsequent walks without
+/// triggering `mmap`, first-touch page faults, and `munmap` on every walk.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(crate) struct EntryChunk {
+    root: Arc<SharedRoot>,
+    bytes: Vec<u8>,
+}
+
+/// Backing storage for one [`WalkEntry`]'s path and walk root.
+#[derive(Clone)]
+pub(crate) enum EntryStorage {
+    Owned {
+        path: PathBuf,
+        root: Arc<SharedRoot>,
+    },
+    #[cfg(unix)]
+    Chunked {
+        chunk: Arc<EntryChunk>,
+        start: u32,
+        len: u32,
+    },
+}
+
+impl EntryStorage {
+    #[inline]
+    fn path_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned { path, .. } => path.as_os_str().as_encoded_bytes(),
+            #[cfg(unix)]
+            Self::Chunked { chunk, start, len } => {
+                let start = *start as usize;
+                &chunk.bytes[start..start + *len as usize]
+            }
+        }
+    }
+
+    #[inline]
+    fn path(&self) -> &Path {
+        match self {
+            Self::Owned { path, .. } => path.as_path(),
+            #[cfg(unix)]
+            Self::Chunked { .. } => {
+                use std::os::unix::ffi::OsStrExt;
+                Path::new(OsStr::from_bytes(self.path_bytes()))
+            }
+        }
+    }
+
+    #[inline]
+    fn shared_root(&self) -> &Arc<SharedRoot> {
+        match self {
+            Self::Owned { root, .. } => root,
+            #[cfg(unix)]
+            Self::Chunked { chunk, .. } => &chunk.root,
+        }
+    }
+
+    fn into_path(self) -> PathBuf {
+        match self {
+            Self::Owned { path, .. } => path,
+            #[cfg(unix)]
+            Self::Chunked { .. } => PathBuf::from(self.path()),
+        }
+    }
+
+    fn take_owned_path(self) -> Option<PathBuf> {
+        match self {
+            Self::Owned { path, .. } => Some(path),
+            #[cfg(unix)]
+            Self::Chunked { .. } => None,
+        }
+    }
+}
+
+/// Per-worker chunked entry accumulator for `collect()`.
+///
+/// On Unix, entries without metadata are appended into contiguous 120 KiB byte
+/// chunks (below glibc's 128 KiB `M_MMAP_THRESHOLD`) and 120 KiB record
+/// segments, avoiding one heap allocation and one cross-thread `Arc<SharedRoot>`
+/// increment per match during traversal. At the end of the worker's run each
+/// chunk is frozen once into an `Arc<EntryChunk>` on the owning thread and
+/// materialized into `Vec<WalkEntry>`.
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct EntryCollector {
+    chunks: Vec<(usize, Vec<u8>)>,
+    segments: Vec<Vec<PendingEntry>>,
+    overflow: Vec<WalkEntry>,
+    len: usize,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct PendingEntry {
+    chunk_index: u32,
+    start: u32,
+    len: u16,
+    depth: u16,
+    flags: u8,
+}
+
+#[cfg(unix)]
+const ENTRY_CHUNK_BYTES: usize = 120 * 1024;
+#[cfg(unix)]
+const ENTRY_RECORD_SEGMENT_BYTES: usize = 120 * 1024;
+#[cfg(unix)]
+const ENTRY_RECORDS_PER_SEGMENT: usize =
+    ENTRY_RECORD_SEGMENT_BYTES / std::mem::size_of::<PendingEntry>();
+#[cfg(unix)]
+const OVERFLOW_CHUNK_INDEX: u32 = u32::MAX;
+#[cfg(unix)]
+const PENDING_FLAG_DIR: u8 = 1 << 0;
+#[cfg(unix)]
+const PENDING_FLAG_SYMLINK: u8 = 1 << 1;
+
+#[cfg(unix)]
+impl EntryCollector {
+    pub(crate) fn push_emitted(&mut self, walker: &Walker, path: &Path, emitted: EmittedEntry) {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        if emitted.metadata.is_some()
+            || bytes.len() > usize::from(u16::MAX)
+            || emitted.depth > usize::from(u16::MAX)
+            || bytes.len() > ENTRY_CHUNK_BYTES
+        {
+            let root = Arc::clone(&walker.roots[emitted.root].shared);
+            self.push_entry(emitted.with_path(path.to_path_buf(), root));
+            return;
+        }
+        let need_new_chunk = match self.chunks.last() {
+            Some((root, buf)) => {
+                *root != emitted.root || buf.len() + bytes.len() > ENTRY_CHUNK_BYTES
+            }
+            None => true,
+        };
+        if need_new_chunk {
+            // Start the very first chunk small so tiny walks do not allocate
+            // 120 KiB upfront; subsequent chunks allocate the full target size
+            // once to avoid reallocations on large walks.
+            let initial_cap = if self.chunks.is_empty() {
+                0
+            } else {
+                ENTRY_CHUNK_BYTES
+            };
+            self.chunks
+                .push((emitted.root, Vec::with_capacity(initial_cap)));
+        }
+        let chunk_index = (self.chunks.len() - 1) as u32;
+        let (_, chunk_buf) = self.chunks.last_mut().expect("chunk exists");
+        let start = chunk_buf.len() as u32;
+        if chunk_buf.len() + bytes.len() > chunk_buf.capacity() {
+            // Grow within the 120 KiB ceiling so the first chunk never crosses
+            // glibc's 128 KiB mmap threshold.
+            let grown = (chunk_buf.capacity().saturating_mul(2))
+                .max(4096)
+                .max(chunk_buf.len() + bytes.len())
+                .min(ENTRY_CHUNK_BYTES);
+            chunk_buf.reserve_exact(grown - chunk_buf.len());
+        }
+        chunk_buf.extend_from_slice(bytes);
+        let flags = (u8::from(emitted.is_dir) * PENDING_FLAG_DIR)
+            | (u8::from(emitted.is_symlink) * PENDING_FLAG_SYMLINK);
+        self.push_record(PendingEntry {
+            chunk_index,
+            start,
+            len: bytes.len() as u16,
+            depth: emitted.depth as u16,
+            flags,
+        });
+    }
+
+    pub(crate) fn push_entry(&mut self, entry: WalkEntry) {
+        let index = self.overflow.len() as u32;
+        self.overflow.push(entry);
+        self.push_record(PendingEntry {
+            chunk_index: OVERFLOW_CHUNK_INDEX,
+            start: index,
+            len: 0,
+            depth: 0,
+            flags: 0,
+        });
+    }
+
+    fn push_record(&mut self, record: PendingEntry) {
+        let need_new_segment = match self.segments.last() {
+            Some(seg) => seg.len() >= ENTRY_RECORDS_PER_SEGMENT,
+            None => true,
+        };
+        if need_new_segment {
+            let cap = if self.segments.is_empty() {
+                0
+            } else {
+                ENTRY_RECORDS_PER_SEGMENT
+            };
+            self.segments.push(Vec::with_capacity(cap));
+        }
+        let seg = self.segments.last_mut().expect("segment exists");
+        if seg.len() == seg.capacity() {
+            let grown = seg
+                .capacity()
+                .saturating_mul(2)
+                .clamp(64, ENTRY_RECORDS_PER_SEGMENT);
+            seg.reserve_exact(grown - seg.len());
+        }
+        seg.push(record);
+        self.len += 1;
+    }
+
+    pub(crate) fn materialize(&mut self, walker: &Walker) -> Vec<WalkEntry> {
+        let total = std::mem::take(&mut self.len);
+        if total == 0 {
+            return Vec::new();
+        }
+        let chunks: Vec<Arc<EntryChunk>> = std::mem::take(&mut self.chunks)
+            .into_iter()
+            .map(|(root, bytes)| {
+                Arc::new(EntryChunk {
+                    root: Arc::clone(&walker.roots[root].shared),
+                    bytes,
+                })
+            })
+            .collect();
+        let mut overflow = std::mem::take(&mut self.overflow).into_iter();
+        let segments = std::mem::take(&mut self.segments);
+        let mut entries = Vec::with_capacity(total);
+        for segment in segments {
+            for record in segment {
+                if record.chunk_index == OVERFLOW_CHUNK_INDEX {
+                    if let Some(entry) = overflow.next() {
+                        entries.push(entry);
+                    }
+                } else {
+                    entries.push(WalkEntry {
+                        storage: EntryStorage::Chunked {
+                            chunk: Arc::clone(&chunks[record.chunk_index as usize]),
+                            start: record.start,
+                            len: u32::from(record.len),
+                        },
+                        is_dir: record.flags & PENDING_FLAG_DIR != 0,
+                        is_symlink: record.flags & PENDING_FLAG_SYMLINK != 0,
+                        depth: usize::from(record.depth),
+                        metadata: None,
+                    });
+                }
+            }
+        }
+        entries
+    }
+}
+
+#[cfg(not(unix))]
+#[derive(Default)]
+pub(crate) struct EntryCollector {
+    entries: Vec<WalkEntry>,
+}
+
+#[cfg(not(unix))]
+impl EntryCollector {
+    pub(crate) fn push_emitted(&mut self, walker: &Walker, path: &Path, emitted: EmittedEntry) {
+        let root = Arc::clone(&walker.roots[emitted.root].shared);
+        self.entries
+            .push(emitted.with_path(path.to_path_buf(), root));
+    }
+
+    pub(crate) fn push_entry(&mut self, entry: WalkEntry) {
+        self.entries.push(entry);
+    }
+
+    pub(crate) fn materialize(&mut self, _walker: &Walker) -> Vec<WalkEntry> {
+        std::mem::take(&mut self.entries)
+    }
+}
+
 /// One matching filesystem entry.
 ///
 /// Entries are [`Clone`], so callers can retain an entry in more than one
 /// collection. Cloning preserves the captured path, walk-root identity, entry
 /// flags, depth, and optional metadata snapshot.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WalkEntry {
-    path: PathBuf,
-    /// The walk root this entry was found under. Shared per root rather than
-    /// copied per entry.
-    root: Arc<SharedRoot>,
+    storage: EntryStorage,
     is_dir: bool,
     is_symlink: bool,
     depth: usize,
@@ -1026,11 +1299,52 @@ pub struct WalkEntry {
     metadata: Option<Box<fs::Metadata>>,
 }
 
+impl fmt::Debug for WalkEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WalkEntry")
+            .field("path", &self.path())
+            .field("root", self.storage.shared_root())
+            .field("is_dir", &self.is_dir)
+            .field("is_symlink", &self.is_symlink)
+            .field("depth", &self.depth)
+            .field("metadata", &self.metadata)
+            .finish()
+    }
+}
+
 impl WalkEntry {
+    pub(crate) const fn from_owned(
+        path: PathBuf,
+        root: Arc<SharedRoot>,
+        is_dir: bool,
+        is_symlink: bool,
+        depth: usize,
+        metadata: Option<Box<fs::Metadata>>,
+    ) -> Self {
+        Self {
+            storage: EntryStorage::Owned { path, root },
+            is_dir,
+            is_symlink,
+            depth,
+            metadata,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shared_root(&self) -> &Arc<SharedRoot> {
+        self.storage.shared_root()
+    }
+
+    #[inline]
+    pub(crate) fn take_owned_path(self) -> Option<PathBuf> {
+        self.storage.take_owned_path()
+    }
+
     /// Absolute or caller-relative path preserved from the walker.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.storage.path()
     }
 
     /// Encoded bytes of [`Self::path`], ready for byte-first matchers.
@@ -1053,7 +1367,7 @@ impl WalkEntry {
     /// ```
     #[must_use]
     pub fn path_bytes(&self) -> &[u8] {
-        self.path.as_os_str().as_encoded_bytes()
+        self.storage.path_bytes()
     }
 
     /// The walk root this entry was found under, exactly as it was given to
@@ -1077,7 +1391,7 @@ impl WalkEntry {
     /// ```
     #[must_use]
     pub fn root(&self) -> &Path {
-        &self.root.path
+        &self.storage.shared_root().path
     }
 
     /// The part of [`path`](Self::path) below [`root`](Self::root): the
@@ -1134,11 +1448,11 @@ impl WalkEntry {
     /// ```
     #[must_use]
     pub fn relative_path(&self) -> &Path {
-        path_from(&self.path, self.root.relative_start)
+        path_from(self.path(), self.storage.shared_root().relative_start)
     }
 
-    /// Consumes the entry and returns its [`path`](Self::path) without
-    /// copying it.
+    /// Consumes the entry and returns its [`path`](Self::path) as an owned
+    /// [`PathBuf`].
     ///
     /// ```
     /// use std::{error::Error, path::PathBuf};
@@ -1160,7 +1474,7 @@ impl WalkEntry {
     /// ```
     #[must_use]
     pub fn into_path(self) -> PathBuf {
-        self.path
+        self.storage.into_path()
     }
 
     /// Whether this entry is a directory according to the selected backend.
@@ -1196,7 +1510,7 @@ impl WalkEntry {
     /// Native basename of this entry, when the path has a final component.
     #[must_use]
     pub fn basename(&self) -> Option<&std::ffi::OsStr> {
-        self.path.file_name()
+        self.path().file_name()
     }
 
     /// Metadata collected when WalkOptions metadata is enabled.
@@ -1747,6 +2061,7 @@ impl std::iter::FusedIterator for WalkResultIter<'_> {}
 pub(crate) type EntryVisitor<'a> = &'a (dyn Fn(&WalkEntry) -> Verdict + Sync + 'a);
 
 /// The visitor [`Walker::collect`] runs: every entry survives.
+#[cfg(test)]
 pub(crate) fn keep_every_entry(_: &WalkEntry) -> Verdict {
     Verdict::Keep
 }
@@ -1807,6 +2122,11 @@ struct ExtensionSuffixes {
     /// Bit `b` is set when some suffix ends in byte `b`, in both cases for
     /// a suffix compared without case.
     last_bytes: [u64; 4],
+    /// True when every active include pattern of the root is an exact
+    /// `**/*.<ext>` pattern (no path prefix, no `directories_only`). For plain
+    /// files already accepted by [`Listing::admit`], this makes the full-path
+    /// glob matcher redundant once ancestor visibility is known.
+    exact_recursive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1828,10 +2148,14 @@ impl FileFilter {
         // An include that can never match adds nothing; if every one is such
         // an include, the empty list accepts no file, as the includes do.
         let mut suffixes = Vec::new();
+        let mut has_active = false;
+        let mut all_exact_recursive = true;
         for pattern in includes {
             if pattern.never_matches {
                 continue;
             }
+            has_active = true;
+            all_exact_recursive &= pattern.exact_recursive_extensions;
             let Some(extensions) = &pattern.extensions else {
                 return Self::AcceptAll;
             };
@@ -1867,6 +2191,7 @@ impl FileFilter {
         Self::Suffixes(Arc::new(ExtensionSuffixes {
             suffixes,
             last_bytes,
+            exact_recursive: has_active && all_exact_recursive,
         }))
     }
 }
@@ -2831,7 +3156,7 @@ impl Walker {
     where
         V: Fn(&WalkEntry) -> Verdict + Sync,
     {
-        self.walk(&SystemBackend, &visitor)
+        self.walk_inner(&SystemBackend, Some(&visitor))
     }
 
     /// The collect implementation both frontends share, with the filesystem
@@ -2840,15 +3165,24 @@ impl Walker {
         self,
         backend: &B,
     ) -> Result<WalkResult, WalkError> {
-        self.walk(backend, &keep_every_entry)
+        self.walk_inner(backend, None)
     }
 
     /// The one traversal `collect` and `visit` share, so a visitor cannot
     /// observe a different tree than a plain collect would.
+    #[cfg(test)]
     fn walk<B: DirectoryBackend + Sync>(
-        mut self,
+        self,
         backend: &B,
         visitor: EntryVisitor<'_>,
+    ) -> Result<WalkResult, WalkError> {
+        self.walk_inner(backend, Some(visitor))
+    }
+
+    fn walk_inner<B: DirectoryBackend + Sync>(
+        mut self,
+        backend: &B,
+        visitor: Option<EntryVisitor<'_>>,
     ) -> Result<WalkResult, WalkError> {
         self.prepare_walk();
         if self.is_cancelled() {
@@ -2863,7 +3197,10 @@ impl Walker {
         if self.threads > 1 {
             return parallel::collect(self, backend, visitor);
         }
-        let mut state = WalkState::new(&self, visitor);
+        let mut state = match visitor {
+            Some(visitor) => WalkState::new(&self, visitor),
+            None => WalkState::new_collect(&self),
+        };
         for index in 0..self.roots.len() {
             if state.check_cancellation() {
                 break;
@@ -2877,11 +3214,12 @@ impl Walker {
                 break;
             }
         }
+        let mut entries = state.take_entries();
         if self.options.sort {
-            sort_order::sort_entries(&self, &mut state.entries);
+            sort_order::sort_entries(&self, &mut entries);
         }
         Ok(WalkResult {
-            entries: state.entries,
+            entries,
             errors: state.errors,
             cancelled: state.cancelled,
         })
@@ -3095,6 +3433,19 @@ impl Walker {
             ignore_errors,
         })
     }
+}
+
+/// Whether `directory`'s root-relative path under `root` contains a hidden
+/// component (leading `.`). Computed once per directory.
+pub(crate) fn directory_has_hidden_component(
+    walker: &Walker,
+    root: usize,
+    directory: &Path,
+) -> bool {
+    let bytes = directory.as_os_str().as_encoded_bytes();
+    let start = walker.roots[root].relative_start;
+    let relative = &bytes[start.min(bytes.len())..];
+    has_hidden_component(relative)
 }
 
 fn has_hidden_component(path: &[u8]) -> bool {
@@ -3395,6 +3746,9 @@ struct TraversalPattern {
     /// Such a pattern selects nothing and prunes nothing, and saying so once
     /// here keeps the decision out of every caller of the four predicates.
     never_matches: bool,
+    /// True when every brace alternative has the exact shape `**/*.<ext>` for
+    /// a plain literal extension and the pattern is not directory-only.
+    exact_recursive_extensions: bool,
 }
 
 impl TraversalPattern {
@@ -3453,6 +3807,13 @@ impl TraversalPattern {
             Some(matcher) => matcher,
             None => Pattern::compile(pattern, options)?,
         };
+        let extensions = prefilter_of_every_alternative(&alternatives, literal_extension);
+        let exact_recursive_extensions = !directories_only
+            && extensions.is_some()
+            && !alternatives.is_empty()
+            && alternatives
+                .iter()
+                .all(|alternative| is_pure_recursive_extension_alternative(alternative));
         Ok(Self {
             source: source.to_vec(),
             matcher,
@@ -3463,11 +3824,12 @@ impl TraversalPattern {
             // component below a visible literal root stays reachable, and a
             // hidden literal root stays its own root.
             literal_roots: prefilter_of_every_alternative(&alternatives, literal_pattern_root),
-            extensions: prefilter_of_every_alternative(&alternatives, literal_extension),
+            extensions,
             // `PatternOptions` has setters only, and a setter that changes
             // nothing is how to read one back.
             case_insensitive: options.case_insensitive(true) == options,
             never_matches: false,
+            exact_recursive_extensions,
         })
     }
 
@@ -3660,6 +4022,21 @@ fn literal_pattern_root(pattern: &[u8]) -> Option<Vec<u8>> {
         prefix
     };
     (!root.is_empty()).then(|| root.to_vec())
+}
+
+/// Whether `pattern` is literally `**/*.<ext>` for a non-empty plain extension
+/// without metacharacters, periods, or separators.
+fn is_pure_recursive_extension_alternative(pattern: &[u8]) -> bool {
+    let Some(extension) = pattern.strip_prefix(b"**/*.") else {
+        return false;
+    };
+    !extension.is_empty()
+        && !extension.iter().any(|&byte| {
+            matches!(
+                byte,
+                b'.' | b'/' | b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\' | b'(' | b')' | b'|'
+            )
+        })
 }
 
 fn literal_extension(pattern: &[u8]) -> Option<Vec<u8>> {
@@ -4379,13 +4756,19 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default)]
 pub(crate) struct Listing {
-    entries: Vec<ListedEntry>,
+    #[cfg(unix)]
+    entries: Vec<ListedSlot>,
+    #[cfg(unix)]
+    names: Vec<u8>,
+    #[cfg(not(unix))]
+    entries: Vec<OwnedListedEntry>,
     #[cfg(all(feature = "native-macos", target_os = "macos"))]
     native_directory: Option<Arc<macos_native::RetainedDirectory>>,
     #[cfg(all(feature = "native-linux", target_os = "linux"))]
     native_directory: Option<Arc<linux_native::RetainedDirectory>>,
-    /// Entries in use. `entries` may be longer: the tail is buffers kept for
-    /// the next directory.
+    /// Entries in use. On non-Unix targets `entries` may be longer because its
+    /// tail retains `OsString` buffers for the next directory.
+    #[cfg(not(unix))]
     len: usize,
     /// Per-entry failures discovered while a backend was completing an
     /// otherwise usable listing. They are delivered after its siblings in FIFO
@@ -4402,6 +4785,17 @@ pub(crate) struct Listing {
     /// The reader passes this listing's entries through [`Listing::admit`]
     /// with a prefilter in place; see [`Listing::admit_entries`].
     admitted: bool,
+    /// Whether this listing contains at least one directory entry. Native
+    /// backends use this to skip retaining a parent descriptor for leaf
+    /// directories that have no subdirectories to open relative to it.
+    #[cfg(any(
+        all(feature = "native-macos", target_os = "macos"),
+        all(feature = "native-linux", target_os = "linux")
+    ))]
+    has_directories: bool,
+    /// Whether any entry in this listing starts with `.` (used to skip
+    /// scanning for `.gitignore`/`.ignore` when no dot-entry is present).
+    has_dot_entry: bool,
 }
 
 #[derive(Debug)]
@@ -4461,24 +4855,48 @@ impl DeferredIoError {
     }
 }
 
-/// One entry of a [`Listing`].
+#[cfg(unix)]
+const LISTED_FLAG_DIR: u8 = 1 << 0;
+#[cfg(unix)]
+const LISTED_FLAG_SYMLINK: u8 = 1 << 1;
+
+#[cfg(unix)]
+#[derive(Debug, Default, Clone, Copy)]
+struct ListedSlot {
+    name_start: u32,
+    name_len: u32,
+    flags: u8,
+}
+
+#[cfg(not(unix))]
 #[derive(Debug, Default, Clone)]
-pub(crate) struct ListedEntry {
+struct OwnedListedEntry {
     name: OsString,
     is_dir: bool,
     is_symlink: bool,
 }
 
-impl ListedEntry {
-    pub(crate) fn name(&self) -> &OsStr {
-        &self.name
+/// Borrowed view of one entry in a [`Listing`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ListedEntry<'a> {
+    name: &'a OsStr,
+    is_dir: bool,
+    is_symlink: bool,
+}
+
+impl<'a> ListedEntry<'a> {
+    #[inline]
+    pub(crate) const fn name(self) -> &'a OsStr {
+        self.name
     }
 
-    pub(crate) const fn is_dir(&self) -> bool {
+    #[inline]
+    pub(crate) const fn is_dir(self) -> bool {
         self.is_dir
     }
 
-    pub(crate) const fn is_symlink(&self) -> bool {
+    #[inline]
+    pub(crate) const fn is_symlink(self) -> bool {
         self.is_symlink
     }
 }
@@ -4487,14 +4905,24 @@ impl Listing {
     /// Drops the previous directory's entries, keeping reusable buffers up to
     /// [`MAX_RETAINED_LISTING_ENTRIES`].
     pub(crate) fn clear(&mut self) {
-        self.len = 0;
+        #[cfg(unix)]
+        {
+            self.entries.clear();
+            self.names.clear();
+        }
+        #[cfg(not(unix))]
+        {
+            self.len = 0;
+        }
         self.filtered = 0;
         self.admitted = false;
+        self.has_dot_entry = false;
         #[cfg(any(
             all(feature = "native-macos", target_os = "macos"),
             all(feature = "native-linux", target_os = "linux")
         ))]
         {
+            self.has_directories = false;
             self.native_directory = None;
         }
         self.deferred_errors.clear();
@@ -4506,12 +4934,19 @@ impl Listing {
     pub(crate) fn shrink_if_oversized(&mut self) {
         if self.entries.len() > MAX_RETAINED_LISTING_ENTRIES {
             self.entries.truncate(MAX_RETAINED_LISTING_ENTRIES);
+            #[cfg(not(unix))]
             if self.len > MAX_RETAINED_LISTING_ENTRIES {
                 self.len = MAX_RETAINED_LISTING_ENTRIES;
             }
         }
         if self.entries.capacity() > MAX_RETAINED_LISTING_ENTRIES {
             self.entries.shrink_to(MAX_RETAINED_LISTING_ENTRIES);
+        }
+        #[cfg(unix)]
+        if self.names.capacity() > MAX_RETAINED_SCRATCH_BYTES
+            && self.names.len() <= MAX_RETAINED_SCRATCH_BYTES
+        {
+            self.names.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
         }
         if self.deferred_errors.capacity() > MAX_RETAINED_DEFERRED_ERRORS
             && self.deferred_errors.len() <= MAX_RETAINED_DEFERRED_ERRORS
@@ -4567,33 +5002,119 @@ impl Listing {
     /// Whether the reader's [`Listing::admit`] already accepted this plain
     /// file by name: true for every kept file except a link and a name with
     /// a leading period, which `admit` keeps without asking.
-    pub(crate) fn admitted_by_reader(&self, entry: &ListedEntry) -> bool {
+    pub(crate) fn admitted_by_reader(&self, entry: ListedEntry<'_>) -> bool {
         self.admitted
             && !entry.is_symlink()
             && entry.name().as_encoded_bytes().first() != Some(&b'.')
     }
 
+    /// Whether the reader's prefilter already proved that this plain file
+    /// satisfies every include pattern of the root (exact `**/*.<ext>` shape),
+    /// leaving only ancestor visibility to check.
+    pub(crate) fn exact_admitted_by_reader(&self, entry: ListedEntry<'_>) -> bool {
+        self.admitted_by_reader(entry)
+            && self
+                .prefilter
+                .as_ref()
+                .is_some_and(|prefilter| prefilter.exact_recursive)
+    }
+
+    /// Number of entries currently stored in this listing.
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        #[cfg(unix)]
+        {
+            self.entries.len()
+        }
+        #[cfg(not(unix))]
+        {
+            self.len
+        }
+    }
+
     /// Entries the directory held, including the ones [`Listing::admit`]
     /// dropped: the measure of how much work reading it was.
     pub(crate) const fn listed(&self) -> usize {
-        self.len + self.filtered
+        self.len() + self.filtered
+    }
+
+    /// Whether this listing contains at least one directory entry.
+    #[cfg(any(
+        all(feature = "native-macos", target_os = "macos"),
+        all(feature = "native-linux", target_os = "linux")
+    ))]
+    pub(crate) const fn has_directories(&self) -> bool {
+        self.has_directories
     }
 
     /// Adds one entry, reusing the buffer left by the directory before.
     pub(crate) fn push(&mut self, name: &OsStr, is_dir: bool, is_symlink: bool) {
-        if self.len == self.entries.len() {
-            self.entries.push(ListedEntry::default());
+        let bytes = name.as_encoded_bytes();
+        self.has_dot_entry |= bytes.first() == Some(&b'.');
+        #[cfg(any(
+            all(feature = "native-macos", target_os = "macos"),
+            all(feature = "native-linux", target_os = "linux")
+        ))]
+        {
+            self.has_directories |= is_dir;
         }
-        let entry = &mut self.entries[self.len];
-        entry.name.clear();
-        entry.name.push(name);
-        entry.is_dir = is_dir;
-        entry.is_symlink = is_symlink;
-        self.len += 1;
+        #[cfg(unix)]
+        {
+            let name_start =
+                u32::try_from(self.names.len()).expect("directory listing names fit in u32");
+            let name_len = u32::try_from(bytes.len()).expect("entry name fits in u32");
+            self.names.extend_from_slice(bytes);
+            let flags =
+                (u8::from(is_dir) * LISTED_FLAG_DIR) | (u8::from(is_symlink) * LISTED_FLAG_SYMLINK);
+            self.entries.push(ListedSlot {
+                name_start,
+                name_len,
+                flags,
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            if self.len == self.entries.len() {
+                self.entries.push(OwnedListedEntry::default());
+            }
+            let entry = &mut self.entries[self.len];
+            entry.name.clear();
+            entry.name.push(name);
+            entry.is_dir = is_dir;
+            entry.is_symlink = is_symlink;
+            self.len += 1;
+        }
     }
 
-    pub(crate) fn entries(&self) -> &[ListedEntry] {
-        &self.entries[..self.len]
+    /// Returns a borrowed view of entry `index`.
+    #[inline]
+    pub(crate) fn entry(&self, index: usize) -> ListedEntry<'_> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let slot = self.entries[index];
+            let start = slot.name_start as usize;
+            let end = start + slot.name_len as usize;
+            ListedEntry {
+                name: OsStr::from_bytes(&self.names[start..end]),
+                is_dir: slot.flags & LISTED_FLAG_DIR != 0,
+                is_symlink: slot.flags & LISTED_FLAG_SYMLINK != 0,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let entry = &self.entries[index];
+            ListedEntry {
+                name: &entry.name,
+                is_dir: entry.is_dir,
+                is_symlink: entry.is_symlink,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries(&self) -> Vec<ListedEntry<'_>> {
+        (0..self.len()).map(|index| self.entry(index)).collect()
     }
 
     /// Records a failure for one entry without throwing away the successfully
@@ -4618,7 +5139,7 @@ impl Listing {
         )
     ))]
     pub(crate) fn contains(&self, name: &str) -> bool {
-        self.entries().iter().any(|entry| entry.name == *name)
+        (0..self.len()).any(|index| self.entry(index).name() == name)
     }
 
     /// Checks in a single pass whether the listing contains a possible spelling
@@ -4628,9 +5149,12 @@ impl Listing {
     /// filesystem that open fails for `.GITIGNORE`, while on APFS/NTFS it
     /// resolves exactly as Git's `open(".gitignore")` does.
     pub(crate) fn present_git_ignore_files(&self) -> [bool; 2] {
+        if !self.has_dot_entry {
+            return [false, false];
+        }
         let mut present = [false; 2];
-        for entry in self.entries() {
-            let bytes = entry.name.as_encoded_bytes();
+        for index in 0..self.len() {
+            let bytes = self.entry(index).name().as_encoded_bytes();
             if bytes.first() != Some(&b'.') {
                 continue;
             }
@@ -5196,7 +5720,7 @@ impl WalkStream {
         let path = frame.task.path.as_path();
         let depth = frame.task.depth;
         let suspended_identity = frame.task.open.suspended_identity();
-        if frame.next_entry < frame.scratch.listing.entries().len()
+        if frame.next_entry < frame.scratch.listing.len()
             && let Err(source) = backend.restore_directory_open(
                 path,
                 suspended_identity,
@@ -5209,7 +5733,8 @@ impl WalkStream {
             return self.error(WalkOperation::ReadDir, path, source, depth == 0);
         }
         frame.task.open = DirectoryOpen::default();
-        while frame.next_entry < frame.scratch.listing.entries().len() {
+        let dir_has_hidden = directory_has_hidden_component(&self.walker, frame.task.root, path);
+        while frame.next_entry < frame.scratch.listing.len() {
             if frame.next_entry.is_multiple_of(CANCELLATION_STRIDE) && self.check_cancellation() {
                 self.stopped = true;
                 self.finish_directory(frame);
@@ -5217,25 +5742,18 @@ impl WalkStream {
             }
             let index = frame.next_entry;
             frame.next_entry += 1;
+            let entry = frame.scratch.listing.entry(index);
             // Most entries of an extension-only query end here, before their
             // path is assembled.
-            if rejected_by_extension(
-                &self.walker,
-                frame.task.root,
-                &frame.scratch.listing,
-                &frame.scratch.listing.entries()[index],
-            ) {
+            if rejected_by_extension(&self.walker, frame.task.root, &frame.scratch.listing, entry) {
                 continue;
             }
-            push_entry_name(
-                &mut frame.scratch.path,
-                frame.scratch.listing.entries()[index].name(),
-            );
+            push_entry_name(&mut frame.scratch.path, entry.name());
             let action = classify_entry(
                 &self.walker,
                 backend,
                 &frame.scratch.path,
-                &frame.scratch.listing.entries()[index],
+                entry,
                 &frame.ignores,
                 depth,
                 TraversalContext {
@@ -5245,12 +5763,14 @@ impl WalkStream {
                     glob_bytes_scratch: &mut frame.scratch.glob_bytes,
                     ignore_scratch: &mut self.ignore_scratch,
                     extension_prefiltered: true,
+                    dir_has_hidden,
                 },
             );
             match action {
                 EntryAction::Skip => reset_to_directory(&mut frame.scratch.path, path),
                 EntryAction::Emit(entry) => {
-                    let entry = entry.with_path(frame.scratch.path.clone());
+                    let root = Arc::clone(&self.walker.roots[entry.root].shared);
+                    let entry = entry.with_path(frame.scratch.path.clone(), root);
                     reset_to_directory(&mut frame.scratch.path, path);
                     self.pending.push(SerialTask::Resume(frame));
                     return Some(Ok(entry));
@@ -5263,7 +5783,8 @@ impl WalkStream {
                     return None;
                 }
                 EntryAction::DescendAndEmit(entry, task) => {
-                    let entry = entry.with_path(frame.scratch.path.clone());
+                    let root = Arc::clone(&self.walker.roots[entry.root].shared);
+                    let entry = entry.with_path(frame.scratch.path.clone(), root);
                     reset_to_directory(&mut frame.scratch.path, path);
                     frame.suspend(backend);
                     self.pending.push(SerialTask::Resume(frame));
@@ -5390,8 +5911,9 @@ impl Iterator for WalkStream {
 
 struct WalkState<'walker> {
     walker: &'walker Walker,
-    visitor: EntryVisitor<'walker>,
+    visitor: Option<EntryVisitor<'walker>>,
     entries: Vec<WalkEntry>,
+    collector: EntryCollector,
     errors: Vec<WalkError>,
     /// Buffers of directories this frontend has finished with. A paused
     /// directory owns its scratch while a child is being processed; completed
@@ -5579,8 +6101,9 @@ impl<'walker> WalkState<'walker> {
     fn new(walker: &'walker Walker, visitor: EntryVisitor<'walker>) -> Self {
         Self {
             walker,
-            visitor,
+            visitor: Some(visitor),
             entries: Vec::new(),
+            collector: EntryCollector::default(),
             errors: Vec::new(),
             scratch: Vec::new(),
             ignore_scratch: gitignore::IgnoreScratch::default(),
@@ -5589,12 +6112,39 @@ impl<'walker> WalkState<'walker> {
         }
     }
 
+    fn new_collect(walker: &'walker Walker) -> Self {
+        Self {
+            walker,
+            visitor: None,
+            entries: Vec::new(),
+            collector: EntryCollector::default(),
+            errors: Vec::new(),
+            scratch: Vec::new(),
+            ignore_scratch: gitignore::IgnoreScratch::default(),
+            spare: PathBuf::new(),
+            cancelled: false,
+        }
+    }
+
+    fn take_entries(&mut self) -> Vec<WalkEntry> {
+        if self.visitor.is_none() {
+            self.collector.materialize(self.walker)
+        } else {
+            std::mem::take(&mut self.entries)
+        }
+    }
+
     /// Asks the visitor about one entry and keeps it if it said so.
     ///
     /// A verdict that drops the entry hands its path buffer back, so the next
     /// entry is assembled in it rather than in a fresh allocation.
     fn emit(&mut self, path: &Path, emitted: EmittedEntry) {
-        let entry = emitted.with_path(own_path(&mut self.spare, path));
+        if self.visitor.is_none() {
+            self.collector.push_emitted(self.walker, path, emitted);
+            return;
+        }
+        let root = Arc::clone(&self.walker.roots[emitted.root].shared);
+        let entry = emitted.with_path(own_path(&mut self.spare, path), root);
         self.emit_owned(entry);
     }
 
@@ -5611,18 +6161,27 @@ impl<'walker> WalkState<'walker> {
     /// Returns the entry if the visitor kept it, and whether its subtree may
     /// still be walked: a pruned directory is not, and after a stop nothing is.
     fn decide(&mut self, entry: WalkEntry) -> (Option<WalkEntry>, bool) {
-        match (self.visitor)(&entry) {
+        let Some(visitor) = self.visitor else {
+            return (Some(entry), true);
+        };
+        match visitor(&entry) {
             Verdict::Keep => (Some(entry), true),
             Verdict::Skip => {
-                self.spare = entry.path;
+                if let Some(path) = entry.take_owned_path() {
+                    self.spare = path;
+                }
                 (None, true)
             }
             Verdict::Prune => {
-                self.spare = entry.path;
+                if let Some(path) = entry.take_owned_path() {
+                    self.spare = path;
+                }
                 (None, false)
             }
             Verdict::Stop => {
-                self.spare = entry.path;
+                if let Some(path) = entry.take_owned_path() {
+                    self.spare = path;
+                }
                 self.cancelled = true;
                 (None, false)
             }
@@ -5665,7 +6224,13 @@ impl<'walker> WalkState<'walker> {
                     self.start_directory(backend, task, &mut pending)?;
                 }
                 SerialTask::Resume(frame) => self.resume_directory(backend, frame, &mut pending)?,
-                SerialTask::Record(entry) => self.entries.push(entry),
+                SerialTask::Record(entry) => {
+                    if self.visitor.is_none() {
+                        self.collector.push_entry(entry);
+                    } else {
+                        self.entries.push(entry);
+                    }
+                }
             }
         }
         Ok(())
@@ -5758,7 +6323,7 @@ impl<'walker> WalkState<'walker> {
         let path = frame.task.path.as_path();
         let depth = frame.task.depth;
         let suspended_identity = frame.task.open.suspended_identity();
-        if frame.next_entry < frame.scratch.listing.entries().len()
+        if frame.next_entry < frame.scratch.listing.len()
             && let Err(source) = backend.restore_directory_open(
                 path,
                 suspended_identity,
@@ -5780,7 +6345,8 @@ impl<'walker> WalkState<'walker> {
             return result;
         }
         frame.task.open = DirectoryOpen::default();
-        while frame.next_entry < frame.scratch.listing.entries().len() {
+        let dir_has_hidden = directory_has_hidden_component(self.walker, frame.task.root, path);
+        while frame.next_entry < frame.scratch.listing.len() {
             // A `Verdict::Stop` is this walk's own decision, already on a local
             // field, and is honoured on the very next entry. The caller's token
             // is polled every [`CANCELLATION_STRIDE`] entries instead of every
@@ -5795,25 +6361,18 @@ impl<'walker> WalkState<'walker> {
             // about; anything that outlives that copies it out.
             let index = frame.next_entry;
             frame.next_entry += 1;
+            let entry = frame.scratch.listing.entry(index);
             // Most entries of an extension-only query end here, before their
             // path is assembled.
-            if rejected_by_extension(
-                self.walker,
-                frame.task.root,
-                &frame.scratch.listing,
-                &frame.scratch.listing.entries()[index],
-            ) {
+            if rejected_by_extension(self.walker, frame.task.root, &frame.scratch.listing, entry) {
                 continue;
             }
-            push_entry_name(
-                &mut frame.scratch.path,
-                frame.scratch.listing.entries()[index].name(),
-            );
+            push_entry_name(&mut frame.scratch.path, entry.name());
             let action = classify_entry(
                 self.walker,
                 backend,
                 &frame.scratch.path,
-                &frame.scratch.listing.entries()[index],
+                entry,
                 &frame.ignores,
                 depth,
                 TraversalContext {
@@ -5823,6 +6382,7 @@ impl<'walker> WalkState<'walker> {
                     glob_bytes_scratch: &mut frame.scratch.glob_bytes,
                     ignore_scratch: &mut self.ignore_scratch,
                     extension_prefiltered: true,
+                    dir_has_hidden,
                 },
             );
             match action {
@@ -5844,7 +6404,9 @@ impl<'walker> WalkState<'walker> {
                 // frontend has always exposed, so its path must now outlive
                 // the paused frame.
                 EntryAction::DescendAndEmit(entry, task) => {
-                    let entry = entry.with_path(own_path(&mut self.spare, &frame.scratch.path));
+                    let root = Arc::clone(&self.walker.roots[entry.root].shared);
+                    let entry =
+                        entry.with_path(own_path(&mut self.spare, &frame.scratch.path), root);
                     reset_to_directory(&mut frame.scratch.path, path);
                     let (kept, descend) = self.decide(entry);
                     if !descend {
@@ -6891,14 +7453,14 @@ mod tests {
 
     /// Re-applies a visitor predicate to a path `collect_outcome` made relative.
     fn keeps_relative(relative: &Path, root: &Path, keeps: impl Fn(&WalkEntry) -> bool) -> bool {
-        let entry = WalkEntry {
-            path: root.join(relative),
-            root: super::RootPlan::new(root.to_path_buf()).shared,
-            is_dir: false,
-            is_symlink: false,
-            depth: 0,
-            metadata: None,
-        };
+        let entry = WalkEntry::from_owned(
+            root.join(relative),
+            super::RootPlan::new(root.to_path_buf()).shared,
+            false,
+            false,
+            0,
+            None,
+        );
         keeps(&entry)
     }
 
@@ -8706,7 +9268,7 @@ mod tests {
             .stream()
             .collect::<Result<Vec<_>, _>>()
             .expect("stream succeeds");
-        streamed.sort_by(|left, right| left.path.cmp(&right.path));
+        streamed.sort_by(|left, right| left.path().cmp(right.path()));
 
         assert_eq!(
             relative_paths_and_depths(serial.entries(), &fixture.root),
@@ -8955,7 +9517,7 @@ mod tests {
                 .stream()
                 .collect::<Result<Vec<_>, _>>()
                 .expect("stream succeeds");
-            streamed.sort_by(|left, right| left.path.cmp(&right.path));
+            streamed.sort_by(|left, right| left.path().cmp(right.path()));
 
             assert_eq!(relative_paths(serial.entries(), &fixture.root), expected);
             assert_eq!(relative_paths(parallel.entries(), &fixture.root), expected);
@@ -15444,7 +16006,7 @@ mod tests {
         if walker.options.sort {
             state
                 .entries
-                .sort_by(|left, right| left.path.cmp(&right.path));
+                .sort_by(|left, right| left.path().cmp(right.path()));
         }
         (state.entries, state.errors)
     }
@@ -15781,7 +16343,7 @@ mod tests {
                 .respect_git_ignore(true)
                 .cancellation(pre_cancelled.clone()),
             &backend,
-            &super::keep_every_entry,
+            None,
         )
         .expect("pre-cancelled parallel::collect succeeds");
         assert!(result.was_cancelled());
@@ -16087,7 +16649,7 @@ mod tests {
                 .respect_git_ignore(true)
                 .cancellation(token),
             &backend,
-            &super::keep_every_entry,
+            None,
         )
         .expect("cancelled 2-root parallel::collect succeeds");
         assert!(result.was_cancelled());
@@ -17116,5 +17678,198 @@ mod tests {
             .expect_err("Abort stops on first root's first ignore error");
         assert_eq!(abort_err.operation(), super::WalkOperation::ReadIgnore);
         assert_eq!(abort_err.path(), expected_ignore_pairs[0].0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entry_collector_handles_multi_chunk_multi_root_and_overflow_in_order() {
+        let mut walker = Walker::new("/alpha")
+            .add_root("/beta")
+            .expect("second root is valid");
+        walker.prepare_walk();
+        let mut collector = super::EntryCollector::default();
+        let mut expected = Vec::new();
+        // Enough entries to spill across multiple 120 KiB path chunks and
+        // multiple 120 KiB record segments, interleaved with root switches and
+        // an overflow entry.
+        for index in 0..8_000_usize {
+            let root = usize::from(index >= 4_000);
+            let root_str = if root == 0 { "/alpha" } else { "/beta" };
+            let rel = format!("dir-{:03}/sub/file-{:05}.c", index % 200, index);
+            let full = PathBuf::from(format!("{root_str}/{rel}"));
+            if index == 4_000 {
+                let overflow = WalkEntry::from_owned(
+                    full.clone(),
+                    std::sync::Arc::clone(&walker.roots[root].shared),
+                    false,
+                    false,
+                    3,
+                    None,
+                );
+                collector.push_entry(overflow);
+            } else {
+                collector.push_emitted(
+                    &walker,
+                    &full,
+                    super::EmittedEntry {
+                        is_dir: false,
+                        is_symlink: index % 17 == 0,
+                        depth: 3,
+                        metadata: None,
+                        root,
+                    },
+                );
+            }
+            expected.push((
+                full,
+                PathBuf::from(root_str),
+                PathBuf::from(rel),
+                index % 17 == 0,
+            ));
+        }
+
+        let entries = collector.materialize(&walker);
+        assert_eq!(entries.len(), expected.len());
+        for (index, (entry, (full, root, rel, is_symlink))) in
+            entries.iter().zip(expected.iter()).enumerate()
+        {
+            assert_eq!(entry.path(), full.as_path());
+            assert_eq!(entry.path_bytes(), full.as_os_str().as_encoded_bytes());
+            assert_eq!(entry.root(), root.as_path());
+            assert_eq!(entry.relative_path(), rel.as_path());
+            assert_eq!(entry.basename(), full.file_name());
+            assert_eq!(entry.depth(), 3);
+            if index != 4_000 {
+                assert_eq!(entry.is_symlink(), *is_symlink);
+            }
+        }
+        let cloned = entries[0].clone();
+        assert_eq!(cloned.path(), entries[0].path());
+        assert!(format!("{cloned:?}").contains("/alpha/dir-000/sub/file-00000.c"));
+        assert_eq!(cloned.into_path(), expected[0].0);
+    }
+
+    #[test]
+    fn exact_recursive_extension_fast_path_agrees_with_full_matcher() {
+        let fixture = Fixture::new();
+        for dir in ["src", ".hidden", "a/.b", "dir.c"] {
+            fs::create_dir_all(fixture.root.join(dir)).expect("create directory");
+        }
+        for file in [
+            ".c",
+            "a.c",
+            "a.h",
+            "a.cc",
+            "a.C",
+            "src/x.h",
+            "src/types.d.ts",
+            ".hidden/a.c",
+            "a/.b/c.c",
+            "dir.c/nested.c",
+        ] {
+            fs::write(fixture.root.join(file), b"ok").expect("write file");
+        }
+
+        let cases: &[(&[&str], bool, bool, WildcardMode)] = &[
+            (&["**/*.{c,h}"], false, false, WildcardMode::ComponentScoped),
+            (&["**/*.{c,h}"], true, false, WildcardMode::ComponentScoped),
+            (&["**/*.{c,h}"], false, true, WildcardMode::ComponentScoped),
+            (
+                &["**/*.{c,h}"],
+                false,
+                false,
+                WildcardMode::SeparatorCrossing,
+            ),
+            (
+                &["**/*.c", "src/**/*.h"],
+                false,
+                false,
+                WildcardMode::ComponentScoped,
+            ),
+            (&["**/*.d.ts"], false, false, WildcardMode::ComponentScoped),
+            (&["**/*.c/"], false, false, WildcardMode::ComponentScoped),
+        ];
+        for &(includes, match_hidden, case_insensitive, mode) in cases {
+            for threads in [1, 4] {
+                let mut walker = Walker::new(&fixture.root)
+                    .threads(threads)
+                    .match_hidden(match_hidden)
+                    .wildcard_mode(mode)
+                    .options(WalkOptions::default().files_only(true).sort(true));
+                for pattern in includes {
+                    walker = walker.include(pattern).expect("valid include");
+                }
+                if case_insensitive {
+                    walker = walker.case_insensitive(true).expect("valid case mode");
+                }
+                let collected: Vec<PathBuf> = walker
+                    .clone()
+                    .collect()
+                    .expect("collect succeeds")
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.relative_path().to_path_buf())
+                    .collect();
+                // Independently verify every file against `ferralk_glob::Pattern`
+                // directly so the exact-extension fast path is checked against
+                // the full glob matcher rather than only against itself.
+                let pattern_options = PatternOptions::walker()
+                    .match_hidden(match_hidden)
+                    .case_insensitive(case_insensitive);
+                let compiled: Vec<(Pattern, bool)> = includes
+                    .iter()
+                    .map(|raw| {
+                        let dirs_only = raw.ends_with('/');
+                        let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+                        (
+                            Pattern::compile(trimmed, pattern_options).expect("valid pattern"),
+                            dirs_only,
+                        )
+                    })
+                    .collect();
+                let mut expected: Vec<PathBuf> = Walker::new(&fixture.root)
+                    .threads(1)
+                    .options(WalkOptions::default().files_only(true).sort(true))
+                    .collect()
+                    .expect("unfiltered walk succeeds")
+                    .entries()
+                    .iter()
+                    .filter(|entry| {
+                        let rel = entry.relative_path().as_os_str().as_encoded_bytes();
+                        compiled.iter().any(|(pattern, dirs_only)| {
+                            if *dirs_only {
+                                return false;
+                            }
+                            match mode {
+                                WildcardMode::ComponentScoped => pattern.is_match_glob_path(rel),
+                                WildcardMode::SeparatorCrossing => {
+                                    pattern.is_match_crossing_path(rel)
+                                }
+                            }
+                        })
+                    })
+                    .map(|entry| entry.relative_path().to_path_buf())
+                    .collect();
+                expected.sort();
+                assert_eq!(
+                    collected, expected,
+                    "fast-path mismatch vs full glob matcher for includes={includes:?} \
+                     match_hidden={match_hidden} case_insensitive={case_insensitive} \
+                     mode={mode:?} threads={threads}"
+                );
+                let visited: Vec<PathBuf> = walker
+                    .visit(|_| Verdict::Keep)
+                    .expect("visit succeeds")
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.relative_path().to_path_buf())
+                    .collect();
+                assert_eq!(
+                    collected, visited,
+                    "mismatch for includes={includes:?} match_hidden={match_hidden} \
+                     case_insensitive={case_insensitive} mode={mode:?} threads={threads}"
+                );
+            }
+        }
     }
 }
