@@ -104,7 +104,7 @@
       "date": "2026-11-29",
       "machine": "4-vCPU Intel Xeon Linux runner",
       "ferralk": "1.2.1",
-      "revision": "bb0a631",
+      "revision": "65ea5c8",
       "threads": 4,
       "repository": {
         "label": "Linux kernel",
@@ -119,21 +119,21 @@
       {
         "id": "roots",
         "unit": "ms",
-        "ferralk": 0.43,
+        "ferralk": 0.38,
         "rows": [
-          { "id": "ignore", "label": "ignore", "value": 2.73, "ratio": 6.35 },
-          { "id": "tinyglobby", "label": "tinyglobby", "value": 1.68, "ratio": 3.91 },
-          { "id": "zlob", "label": "zlob", "value": 8.36, "ratio": 19.44 }
+          { "id": "ignore", "label": "ignore", "value": 2.59, "ratio": 6.82 },
+          { "id": "tinyglobby", "label": "tinyglobby", "value": 1.68, "ratio": 4.42 },
+          { "id": "zlob", "label": "zlob", "value": 9.01, "ratio": 23.71 }
         ]
       },
       {
         "id": "tree",
         "unit": "ms",
-        "ferralk": 9.72,
+        "ferralk": 8.05,
         "rows": [
-          { "id": "zlob", "label": "zlob", "value": 6.89, "ratio": 0.71 },
-          { "id": "ignore", "label": "ignore", "value": 19.3, "ratio": 1.99 },
-          { "id": "tinyglobby", "label": "tinyglobby", "value": 52.32, "ratio": 5.38 }
+          { "id": "zlob", "label": "zlob", "value": 6.74, "ratio": 0.84 },
+          { "id": "ignore", "label": "ignore", "value": 19.62, "ratio": 2.44 },
+          { "id": "tinyglobby", "label": "tinyglobby", "value": 47.08, "ratio": 5.85 }
         ]
       },
       {
@@ -143,7 +143,7 @@
         "rows": [
           { "id": "zlob", "label": "zlob", "value": 18, "ratio": 3 },
           { "id": "globset", "label": "globset", "value": 37, "ratio": 6.17 },
-          { "id": "picomatch", "label": "picomatch", "value": 47.8, "ratio": 7.97 }
+          { "id": "picomatch", "label": "picomatch", "value": 43.8, "ratio": 7.3 }
         ]
       }
     ]

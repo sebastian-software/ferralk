@@ -48,8 +48,8 @@ compatible with zlob and deliberately has no C ABI.
   that out from the pattern. With `ignore`, the same saving needs a
   hand-written `filter_entry`, and passing the globs as overrides alone still
   reads the whole tree. On the Linux kernel in the [benchmarks](#benchmarks)
-  below, `{fs,net}/**/*.{c,h}` takes 0.43 ms against 2.73 ms for hand-pruned
-  `ignore` — and Ferralk walking *serially* takes 1.23 ms, ahead of every
+  below, `{fs,net}/**/*.{c,h}` takes 0.38 ms against 2.59 ms for hand-pruned
+  `ignore` — and Ferralk walking *serially* takes 1.11 ms, ahead of every
   parallel walker measured, because not opening a directory beats opening it
   on four threads.
 - **Sized for the machine, not for the core count.** A warm walk is filesystem
@@ -231,7 +231,7 @@ switch that changes it.
 
 Three real projects, each at a pinned release, walked by the libraries people
 reach for. Measured on 2026-11-29 on a Blacksmith Linux runner (4 vCPU, warm
-cache, 4 threads for every parallel walker), median of three independent jobs.
+cache, 4 threads for every parallel walker), median of six independent jobs.
 Every library had to find the same files before it was timed. Lower is better.
 
 **Search named folders** — `{fs,net}/**/*.{c,h}` in the kernel,
@@ -240,25 +240,25 @@ Every library had to find the same files before it was timed. Lower is better.
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| **Ferralk** | **0.43 ms** | **0.16 ms** | 1.76 ms |
-| zlob 1.8 | 8.36 ms | 0.26 ms | **1.38 ms** |
-| `ignore`, pruning written by hand | 2.73 ms | 1.18 ms | 5.06 ms |
-| `jwalk` + `globset` | 33.11 ms | 2.80 ms | 13.98 ms |
-| `glob` | 5.16 ms | 0.35 ms | 13.78 ms |
-| `tinyglobby` (Node.js) | 1.68 ms | 0.45 ms | 9.58 ms |
-| `fast-glob` (Node.js) | 2.88 ms | 0.51 ms | 15.15 ms |
+| **Ferralk** | **0.38 ms** | **0.14 ms** | 1.56 ms |
+| zlob 1.8 | 9.01 ms | 0.27 ms | **1.38 ms** |
+| `ignore`, pruning written by hand | 2.59 ms | 1.18 ms | 5.30 ms |
+| `jwalk` + `globset` | 32.94 ms | 2.96 ms | 11.81 ms |
+| `glob` | 5.17 ms | 0.36 ms | 12.11 ms |
+| `tinyglobby` (Node.js) | 1.68 ms | 0.36 ms | 9.62 ms |
+| `fast-glob` (Node.js) | 2.75 ms | 0.43 ms | 13.37 ms |
 
 **Search every folder** — `**/*.{c,h}`, `**/*.{js,ts,tsx}` and `**/*.py`:
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| **Ferralk** | 9.72 ms | 1.11 ms | 3.61 ms |
-| zlob 1.8 | **6.89 ms** | **0.89 ms** | **2.97 ms** |
-| `ignore` | 19.30 ms | 3.73 ms | 7.64 ms |
-| `jwalk` + `globset` | 35.25 ms | 3.65 ms | 12.85 ms |
-| `glob` | 141.68 ms | 17.03 ms | 27.69 ms |
-| `fdir` + `picomatch` (Node.js) | 46.52 ms | 4.61 ms | 17.93 ms |
-| `fast-glob` (Node.js) | 83.39 ms | 8.47 ms | 33.54 ms |
+| **Ferralk** | 8.05 ms | 0.93 ms | 3.33 ms |
+| zlob 1.8 | **6.74 ms** | **0.76 ms** | **2.82 ms** |
+| `ignore` | 19.62 ms | 4.05 ms | 7.46 ms |
+| `jwalk` + `globset` | 35.13 ms | 3.57 ms | 12.02 ms |
+| `glob` | 142.29 ms | 15.25 ms | 28.42 ms |
+| `fdir` + `picomatch` (Node.js) | 41.75 ms | 4.92 ms | 17.89 ms |
+| `fast-glob` (Node.js) | 80.86 ms | 8.20 ms | 32.24 ms |
 
 **Match one path** — `src/deep/nested/main.rs` against `src/**/*.rs`, compiled
 once:
@@ -267,16 +267,16 @@ once:
 | --- | ---: | ---: |
 | **Ferralk** | **6 ns** | **2 ns** |
 | zlob 1.8 | 18 ns | **2 ns** |
-| `wax` | 22 ns | 22 ns |
+| `wax` | 23 ns | 23 ns |
 | `globset` | 37 ns | 38 ns |
-| `glob` | 60 ns | 72 ns |
-| `picomatch` (Node.js) | 48 ns | 50 ns |
+| `glob` | 59 ns | 69 ns |
+| `picomatch` (Node.js) | 44 ns | 49 ns |
 
 The margin on named folders depends on how much they leave out: Home
 Assistant's `homeassistant/` holds more than half the project, so there is
 little to skip. The Ferralk rows are the default build, which on Linux reads
 directories through the `native-linux` backend; with `default-features = false`
-the every-folder searches take 11.43, 1.20 and 4.31 ms. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-29)
+the every-folder searches take 9.56, 1.13 and 3.81 ms. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-29)
 has every arm, the exact versions, the macOS numbers and how to rerun it; the
 [Palamedes adoption](docs/palamedes-adoption.md) report measures the same
 question inside a real consumer.

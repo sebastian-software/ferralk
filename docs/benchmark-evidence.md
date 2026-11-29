@@ -29,12 +29,12 @@ harness's `--repos` mode. Lower is better.
 | | |
 | --- | --- |
 | Runner | Blacksmith `blacksmith-4vcpu-ubuntu-2404`: 4 vCPU Intel Xeon under KVM, Linux 6.6, ext4 |
-| Ferralk version | 1.2.1 at `bb0a631`, the default build of that revision (`native-linux` backend, the Linux default since the ADR-0010 amendment of 2026-11-29); not yet released |
+| Ferralk version | 1.2.1 at `65ea5c8`, the default build of that revision (`native-linux` backend, the Linux default since the ADR-0010 amendment of 2026-11-29), with the chunked result storage of [#533](https://github.com/sebastian-software/ferralk/pull/533); not yet released |
 | Toolchains | rustc 1.99.1, release profile; Node.js 26.13.1 |
 | Rust libraries | zlob 1.8.3, `ignore` 0.4.35, `jwalk` 0.9.0, `globset` 0.4.22, `walkdir` 2.5.1, `wax` 0.7.0, `glob` 0.3.4, `glob-match` 0.2.1 |
 | Node.js libraries | `tinyglobby` 0.2.17, `fast-glob` 3.3.3, `glob` 14.0.6, `fdir` 6.5.0 + `picomatch` 4.0.7, `micromatch` 4.0.8, `minimatch` 11.0.9 |
 | Threads | 4 for every parallel arm |
-| Method | Three independent jobs on fresh runners ([run 46234405489](https://github.com/sebastian-software/ferralk/actions/runs/46234405489)). A cell is the median of the three jobs' Criterion point estimates, or for Node.js of the three jobs' medians of ten samples (fifteen samples of 100,000 matches for the matchers). The Rust walker rows come from the native-backend step, so every Rust arm in a column shared its job. The `glob` and `glob-match` rows were added a day later from the same three-job setup ([run 46247416661](https://github.com/sebastian-software/ferralk/actions/runs/46247416661)). Warm cache. |
+| Method | Six independent jobs on fresh runners, three each in [run 46262476102](https://github.com/sebastian-software/ferralk/actions/runs/46262476102) and [run 46265570304](https://github.com/sebastian-software/ferralk/actions/runs/46265570304). A cell is the median of the six jobs' Criterion point estimates, or for Node.js of the six jobs' medians of ten samples (fifteen samples of 100,000 matches for the matchers). The Rust walker rows come from the native-backend step, so every Rust arm in a column shared its job. Warm cache. |
 
 | Repository | Tag | Files | Every folder | Matches | Named folders | Matches |
 | --- | --- | ---: | --- | ---: | --- | ---: |
@@ -59,81 +59,84 @@ would. `glob-match` reads the pattern on every call, like `fast-glob`.
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| Ferralk | **0.43 ms** | **0.16 ms** | 1.76 ms |
-| zlob 1.8.3 | 8.36 ms | 0.26 ms | **1.38 ms** |
-| `ignore`, pruning written by hand | 2.73 ms | 1.18 ms | 5.06 ms |
-| `ignore`, globs as overrides | 16.16 ms | 2.73 ms | 7.73 ms |
-| `jwalk` + `globset` | 33.11 ms | 2.80 ms | 13.98 ms |
-| `walkdir` + `globset`, serial | 49.71 ms | 3.84 ms | 20.84 ms |
-| `glob`, serial | 5.16 ms | 0.35 ms | 13.78 ms |
-| `tinyglobby` (Node.js) | 1.68 ms | 0.45 ms | 9.58 ms |
-| `fast-glob` (Node.js) | 2.88 ms | 0.51 ms | 15.15 ms |
-| `glob` (Node.js) | 3.56 ms | 0.63 ms | 16.37 ms |
-| `fdir` + `picomatch` (Node.js) | 35.23 ms | 3.20 ms | 17.92 ms |
+| Ferralk | **0.38 ms** | **0.14 ms** | 1.56 ms |
+| zlob 1.8.3 | 9.01 ms | 0.27 ms | **1.38 ms** |
+| `ignore`, pruning written by hand | 2.59 ms | 1.18 ms | 5.30 ms |
+| `ignore`, globs as overrides | 18.14 ms | 2.78 ms | 7.20 ms |
+| `jwalk` + `globset` | 32.94 ms | 2.96 ms | 11.81 ms |
+| `walkdir` + `globset`, serial | 46.21 ms | 3.84 ms | 19.50 ms |
+| `glob`, serial | 5.17 ms | 0.36 ms | 12.11 ms |
+| `tinyglobby` (Node.js) | 1.68 ms | 0.36 ms | 9.62 ms |
+| `fast-glob` (Node.js) | 2.75 ms | 0.43 ms | 13.37 ms |
+| `glob` (Node.js) | 3.49 ms | 0.54 ms | 15.81 ms |
+| `fdir` + `picomatch` (Node.js) | 30.37 ms | 3.35 ms | 16.38 ms |
 
 ### Search every folder
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| Ferralk | 9.72 ms | 1.11 ms | 3.61 ms |
-| zlob 1.8.3 | **6.89 ms** | **0.89 ms** | **2.97 ms** |
-| `ignore`, globs as overrides | 19.30 ms | 3.73 ms | 7.64 ms |
-| `jwalk` + `globset` | 35.25 ms | 3.65 ms | 12.85 ms |
-| `walkdir` + `globset`, serial | 53.07 ms | 4.49 ms | 20.15 ms |
-| `glob`, serial | 141.68 ms | 17.03 ms | 27.69 ms |
-| `fdir` + `picomatch` (Node.js) | 46.52 ms | 4.61 ms | 17.93 ms |
-| `tinyglobby` (Node.js) | 52.32 ms | — | 22.93 ms |
-| `fast-glob` (Node.js) | 83.39 ms | 8.47 ms | 33.54 ms |
-| `glob` (Node.js) | 145.21 ms | 12.68 ms | 46.03 ms |
+| Ferralk | 8.05 ms | 0.93 ms | 3.33 ms |
+| zlob 1.8.3 | **6.74 ms** | **0.76 ms** | **2.82 ms** |
+| `ignore`, globs as overrides | 19.62 ms | 4.05 ms | 7.46 ms |
+| `jwalk` + `globset` | 35.13 ms | 3.57 ms | 12.02 ms |
+| `walkdir` + `globset`, serial | 52.35 ms | 4.48 ms | 17.67 ms |
+| `glob`, serial | 142.29 ms | 15.25 ms | 28.42 ms |
+| `fdir` + `picomatch` (Node.js) | 41.75 ms | 4.92 ms | 17.89 ms |
+| `tinyglobby` (Node.js) | 47.08 ms | — | 21.02 ms |
+| `fast-glob` (Node.js) | 80.86 ms | 8.20 ms | 32.24 ms |
+| `glob` (Node.js) | 129.78 ms | 10.35 ms | 42.80 ms |
 
-With `default-features = false`, the portable backend, Ferralk takes 11.43,
-1.20 and 4.31 ms here, and 0.51, 0.18 and 2.11 ms for the named folders.
-Serial Ferralk takes 1.23, 0.17 and 5.52 ms for the named folders: on the
+With `default-features = false`, the portable backend, Ferralk takes 9.56,
+1.13 and 3.81 ms here, and 0.43, 0.17 and 1.99 ms for the named folders.
+Serial Ferralk takes 1.11, 0.15 and 4.32 ms for the named folders: on the
 kernel and React one thread is ahead of every other library's parallel arm,
 zlob included.
 
 ### Match one path
 
 `src/deep/nested/main.txt` and `src/deep/nested/main.rs` against
-`src/**/*.rs`, compiled once outside the loop, in the same three jobs.
+`src/**/*.rs`, compiled once outside the loop, in the same six jobs.
 
 | Library | Match | Non-match |
 | --- | ---: | ---: |
 | Ferralk | **6 ns** | **2 ns** |
 | zlob 1.8.3 | 18 ns | **2 ns** |
-| `wax` | 22 ns | 22 ns |
+| `wax` | 23 ns | 23 ns |
 | `globset` | 37 ns | 38 ns |
-| `fast-glob` (Rust) | 52 ns | 59 ns |
-| `glob` | 60 ns | 72 ns |
-| `glob-match` | 80 ns | 83 ns |
-| `picomatch` (Node.js) | 47.8 ns | 50.2 ns |
-| `micromatch` (Node.js) | 45.7 ns | 50.0 ns |
-| `minimatch` (Node.js) | 50.7 ns | 38.6 ns |
+| `fast-glob` (Rust) | 45 ns | 54 ns |
+| `glob` | 59 ns | 69 ns |
+| `glob-match` | 78 ns | 92 ns |
+| `picomatch` (Node.js) | 43.8 ns | 48.9 ns |
+| `micromatch` (Node.js) | 44.1 ns | 48.9 ns |
+| `minimatch` (Node.js) | 50.3 ns | 39.0 ns |
 
 ### Reading these
 
 - **Where the pattern names its folders, Ferralk opens only those.** On the
-  kernel that is 0.43 ms against 2.73 ms for `ignore` with the pruning written
-  by hand and 8.36 ms for zlob, which reads the whole tree for this query.
+  kernel that is 0.38 ms against 2.59 ms for `ignore` with the pruning written
+  by hand and 9.01 ms for zlob, which reads the whole tree for this query.
   The margin depends on how much the named folders leave out: Home
   Assistant's `homeassistant/` holds more than half the project, and there
   zlob is ahead.
-- **Where every folder has to be read, zlob 1.8 is ahead**, by 1.2–1.4x with
-  the default build and 1.5–1.6x with the portable backend. The gap was
+- **Where every folder has to be read, zlob 1.8 is ahead**, by about 1.2x
+  with the default build and 1.3–1.5x with the portable backend. The gap was
+  1.2–1.4x before the chunked result storage and batched scheduling of
+  [#533](https://github.com/sebastian-software/ferralk/pull/533), and
   1.2–1.7x before the per-entry work of
   [#527](https://github.com/sebastian-software/ferralk/pull/527) and the
   native default of [#529](https://github.com/sebastian-software/ferralk/pull/529).
   Ferralk is ahead of every other Rust crate and every Node.js library here.
 - **Matching is the widest margin**: 6 ns against 18–37 ns for zlob, `wax`
-  and `globset`, 60–80 ns for `glob` and `glob-match`, and 40–50 ns for the
+  and `globset`, 59–78 ns for `glob` and `glob-match`, and 44–50 ns for the
   Node.js matchers.
-- **One runner and one cache state.** Single jobs spread by up to a third on
-  the Home Assistant rows, which is why a cell is a median of three. The same
+- **One runner and one cache state.** Single jobs spread by up to half on the
+  every-folder rows, which is why a cell is a median of six. The same
   jobs on Blacksmith's macOS profile (`blacksmith-6vcpu-macos-26`, an Apple M4
-  Pro VM) spread by up to 80% between jobs, so they are context, not a
+  Pro VM) spread by up to 85% between jobs, so they are context, not a
   published row: there Ferralk is well ahead on the kernel's and React's
-  named folders, level with zlob on Home Assistant's, and behind it by less
-  than that spread on every-folder searches. The kernel has a dozen files
+  named folders and level with zlob on Home Assistant's; on every-folder
+  searches it is ahead on React, level on Home Assistant and behind on the
+  kernel, each by less than that spread. The kernel has a dozen files
   that differ only in case, which the macOS file system folds together.
 
 The [comparison on the generated 53,601-file tree](#engine-comparison-repository-shape)
