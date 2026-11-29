@@ -19,17 +19,19 @@ use crossbeam_deque::{Steal, Stealer, Worker};
 
 use super::{
     AncestorChain, CANCELLATION_STRIDE, DirectoryBackend, DirectoryEntryCheck, EntryCollector,
-    EntryVisitor, ErrorPolicy, Listing, Verdict, WalkEntry, WalkError, WalkOperation, WalkResult,
-    Walker, check_directory_entry,
+    EntrySpare, EntryVisitor, ErrorPolicy, Listing, Verdict, WalkEntry, WalkError, WalkOperation,
+    WalkResult, Walker, check_directory_entry,
     classify::{
         DirectoryTask, EmittedEntry, EntryAction, RootTask, TraversalContext, classify_entry,
         rejected_by_extension,
     },
-    directory_has_hidden_component, own_path,
+    classify_directory_context,
     parallel_stream::{StreamControl, StreamMessage, StreamSink},
     push_entry_name, reset_to_directory,
     scheduler::{CacheLine, Coordinator, Scheduler, WorkerSlot},
 };
+#[cfg(unix)]
+use super::{PlainFileFastPath, needs_separator_before_name, plain_file_fast_path};
 
 pub(super) fn collect<B: DirectoryBackend + Sync>(
     walker: Walker,
@@ -599,7 +601,7 @@ impl<'backend> Shared<'backend> {
             ..
         } = worker;
         let root = Arc::clone(&self.walker.roots[emitted.root].shared);
-        let entry = emitted.with_path(own_path(spare, path), root);
+        let entry = spare.build_entry(path, root, emitted);
         let Some(visitor) = self.visitor else {
             entries.push(entry);
             return EmitOutcome::Descend;
@@ -610,21 +612,15 @@ impl<'backend> Shared<'backend> {
                 EmitOutcome::Descend
             }
             Verdict::Skip => {
-                if let Some(owned) = entry.take_owned_path() {
-                    *spare = owned;
-                }
+                spare.recycle(entry);
                 EmitOutcome::Descend
             }
             Verdict::Prune => {
-                if let Some(owned) = entry.take_owned_path() {
-                    *spare = owned;
-                }
+                spare.recycle(entry);
                 EmitOutcome::Prune
             }
             Verdict::Stop => {
-                if let Some(owned) = entry.take_owned_path() {
-                    *spare = owned;
-                }
+                spare.recycle(entry);
                 self.stop();
                 EmitOutcome::Stop
             }
@@ -760,8 +756,8 @@ struct WorkerScratch {
     path: PathBuf,
     glob_bytes: Vec<u8>,
     ignore_scratch: super::gitignore::IgnoreScratch,
-    /// The path buffer the last dropped entry left behind. See [`own_path`].
-    spare: PathBuf,
+    /// Reusable entry allocation left behind by the last dropped visitor entry.
+    spare: EntrySpare,
 }
 
 /// Streams remaining roots into `shared.scheduler` in a single
@@ -844,7 +840,7 @@ impl WorkerScratch {
             path: PathBuf::new(),
             glob_bytes: Vec::new(),
             ignore_scratch: super::gitignore::IgnoreScratch::default(),
-            spare: PathBuf::new(),
+            spare: EntrySpare::default(),
         }
     }
 
@@ -1191,10 +1187,18 @@ fn walk_directory(
             prepare_directory(shared, worker, task, ignore_errors)?
         }
     };
-    worker.path.clear();
-    worker.path.push(&path);
-    let dir_has_hidden =
-        directory_has_hidden_component(&shared.walker, root, &path, &worker.listing);
+    let dir_ctx = classify_directory_context(&shared.walker, root, &path);
+    #[cfg(unix)]
+    let fast_plain = if shared.visitor.is_none() && shared.sink.is_none() {
+        plain_file_fast_path(&shared.walker, root, depth + 1, &worker.listing, dir_ctx)
+    } else {
+        PlainFileFastPath::Disabled
+    };
+    #[cfg(unix)]
+    let dir_bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(unix)]
+    let needs_sep = needs_separator_before_name(dir_bytes);
+    let mut worker_path_ready = false;
     let end_index = (start_index + LISTING_BATCH_SIZE).min(worker.listing.len());
     for index in start_index..end_index {
         // Once per directory above, and then every [`CANCELLATION_STRIDE`]
@@ -1224,10 +1228,37 @@ fn walk_directory(
             }
         }
         let entry = worker.listing.entry(index);
+        #[cfg(unix)]
+        if !matches!(fast_plain, PlainFileFastPath::Disabled)
+            && !entry.is_dir()
+            && !entry.is_symlink()
+        {
+            let name_bytes = entry.name().as_encoded_bytes();
+            if name_bytes.first() != Some(&b'.') {
+                if matches!(fast_plain, PlainFileFastPath::EmitAll)
+                    || shared.walker.may_include_file(root, name_bytes)
+                {
+                    worker.collector.push_plain_file(
+                        &shared.walker,
+                        root,
+                        dir_bytes,
+                        needs_sep,
+                        name_bytes,
+                        depth + 1,
+                    );
+                }
+                continue;
+            }
+        }
         // Most entries of an extension-only query end here, before their
         // path is assembled.
         if rejected_by_extension(&shared.walker, root, &worker.listing, entry) {
             continue;
+        }
+        if !worker_path_ready {
+            worker.path.clear();
+            worker.path.push(&path);
+            worker_path_ready = true;
         }
         // The entry's path exists only for as long as it is being decided
         // about; anything that outlives that copies it out.
@@ -1246,7 +1277,8 @@ fn walk_directory(
                 glob_bytes_scratch: &mut worker.glob_bytes,
                 ignore_scratch: &mut worker.ignore_scratch,
                 extension_prefiltered: true,
-                dir_has_hidden,
+                dir_has_hidden: dir_ctx.dir_has_hidden,
+                exact_recursive_dir: dir_ctx.exact_recursive_dir,
             },
         );
         let should_continue = act(shared, worker, action);
