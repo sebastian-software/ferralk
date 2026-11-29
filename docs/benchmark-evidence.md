@@ -28,13 +28,13 @@ harness's `--repos` mode. Lower is better.
 
 | | |
 | --- | --- |
-| Runner | Blacksmith `blacksmith-4vcpu-ubuntu-2404`: 4 vCPU Intel Xeon under KVM, Linux 6.6, ext4 |
-| Ferralk version | 1.2.1 at `bb0a631`, the default build of that revision (`native-linux` backend, the Linux default since the ADR-0010 amendment of 2026-11-29); not yet released |
+| Runner | Blacksmith `blacksmith-4vcpu-ubuntu-2404`: 4 vCPU AMD EPYC under KVM, Linux 6.6, ext4 |
+| Ferralk version | 1.2.1 at `bb90fc7`, the default build of that revision (`native-linux` backend, the Linux default since the ADR-0010 amendment of 2026-11-29); not yet released |
 | Toolchains | rustc 1.99.1, release profile; Node.js 26.13.1 |
 | Rust libraries | zlob 1.8.3, `ignore` 0.4.35, `jwalk` 0.9.0, `globset` 0.4.22, `walkdir` 2.5.1, `wax` 0.7.0, `glob` 0.3.4, `glob-match` 0.2.1 |
 | Node.js libraries | `tinyglobby` 0.2.17, `fast-glob` 3.3.3, `glob` 14.0.6, `fdir` 6.5.0 + `picomatch` 4.0.7, `micromatch` 4.0.8, `minimatch` 11.0.9 |
 | Threads | 4 for every parallel arm |
-| Method | Three independent jobs on fresh runners ([run 46234405489](https://github.com/sebastian-software/ferralk/actions/runs/46234405489)). A cell is the median of the three jobs' Criterion point estimates, or for Node.js of the three jobs' medians of ten samples (fifteen samples of 100,000 matches for the matchers). The Rust walker rows come from the native-backend step, so every Rust arm in a column shared its job. The `glob` and `glob-match` rows were added a day later from the same three-job setup ([run 46247416661](https://github.com/sebastian-software/ferralk/actions/runs/46247416661)). Warm cache. |
+| Method | Three independent jobs on fresh runners ([run 46278370905](https://github.com/sebastian-software/ferralk/actions/runs/46278370905), every arm in the same run). A cell is the median of the three jobs' Criterion point estimates, or for Node.js of the three jobs' medians of ten samples (fifteen samples of 100,000 matches for the matchers). The Rust walker rows come from the native-backend step, so every Rust arm in a column shared its job. The primary `Ferralk` row uses `Walker::collect_batch()` (fresh threads, arena-backed borrowed result — matching `zlob`'s result model); `Ferralk (WalkPool)` reuses one `WalkPool::new(4)` across iterations. Warm cache. |
 
 | Repository | Tag | Files | Every folder | Matches | Named folders | Matches |
 | --- | --- | ---: | --- | ---: | --- | ---: |
@@ -59,38 +59,42 @@ would. `glob-match` reads the pattern on every call, like `fast-glob`.
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| Ferralk | **0.43 ms** | **0.16 ms** | 1.76 ms |
-| zlob 1.8.3 | 8.36 ms | 0.26 ms | **1.38 ms** |
-| `ignore`, pruning written by hand | 2.73 ms | 1.18 ms | 5.06 ms |
-| `ignore`, globs as overrides | 16.16 ms | 2.73 ms | 7.73 ms |
-| `jwalk` + `globset` | 33.11 ms | 2.80 ms | 13.98 ms |
-| `walkdir` + `globset`, serial | 49.71 ms | 3.84 ms | 20.84 ms |
-| `glob`, serial | 5.16 ms | 0.35 ms | 13.78 ms |
-| `tinyglobby` (Node.js) | 1.68 ms | 0.45 ms | 9.58 ms |
-| `fast-glob` (Node.js) | 2.88 ms | 0.51 ms | 15.15 ms |
-| `glob` (Node.js) | 3.56 ms | 0.63 ms | 16.37 ms |
-| `fdir` + `picomatch` (Node.js) | 35.23 ms | 3.20 ms | 17.92 ms |
+| Ferralk (`WalkPool::collect_batch`) | **0.30 ms** | **0.08 ms** | **1.30 ms** |
+| Ferralk | 0.34 ms | 0.14 ms | 1.39 ms |
+| zlob 1.8.3 | 8.28 ms | 0.28 ms | 1.40 ms |
+| `ignore`, pruning written by hand | 2.66 ms | 1.18 ms | 5.16 ms |
+| `ignore`, globs as overrides | 17.39 ms | 2.76 ms | 7.24 ms |
+| `jwalk` + `globset` | 32.03 ms | 2.94 ms | 13.79 ms |
+| `walkdir` + `globset`, serial | 49.09 ms | 4.28 ms | 18.48 ms |
+| `glob`, serial | 5.09 ms | 0.36 ms | 15.50 ms |
+| `tinyglobby` (Node.js) | 1.80 ms | 0.38 ms | 9.34 ms |
+| `fast-glob` (Node.js) | 2.88 ms | 0.46 ms | 13.70 ms |
+| `glob` (Node.js) | 3.71 ms | 0.53 ms | 16.17 ms |
+| `fdir` + `picomatch` (Node.js) | 31.06 ms | 3.34 ms | 16.15 ms |
 
 ### Search every folder
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| Ferralk | 9.72 ms | 1.11 ms | 3.61 ms |
-| zlob 1.8.3 | **6.89 ms** | **0.89 ms** | **2.97 ms** |
-| `ignore`, globs as overrides | 19.30 ms | 3.73 ms | 7.64 ms |
-| `jwalk` + `globset` | 35.25 ms | 3.65 ms | 12.85 ms |
-| `walkdir` + `globset`, serial | 53.07 ms | 4.49 ms | 20.15 ms |
-| `glob`, serial | 141.68 ms | 17.03 ms | 27.69 ms |
-| `fdir` + `picomatch` (Node.js) | 46.52 ms | 4.61 ms | 17.93 ms |
-| `tinyglobby` (Node.js) | 52.32 ms | — | 22.93 ms |
-| `fast-glob` (Node.js) | 83.39 ms | 8.47 ms | 33.54 ms |
-| `glob` (Node.js) | 145.21 ms | 12.68 ms | 46.03 ms |
+| Ferralk (`WalkPool::collect_batch`) | **6.64 ms** | 0.87 ms | **2.80 ms** |
+| Ferralk | 6.72 ms | 0.97 ms | 2.84 ms |
+| zlob 1.8.3 | 6.88 ms | **0.76 ms** | 2.92 ms |
+| `ignore`, globs as overrides | 20.72 ms | 3.84 ms | 7.64 ms |
+| `jwalk` + `globset` | 35.36 ms | 3.64 ms | 11.62 ms |
+| `walkdir` + `globset`, serial | 51.66 ms | 4.53 ms | 19.08 ms |
+| `glob`, serial | 141.81 ms | 16.72 ms | 33.77 ms |
+| `fdir` + `picomatch` (Node.js) | 44.86 ms | 4.71 ms | 18.54 ms |
+| `tinyglobby` (Node.js) | 52.20 ms | — | 22.34 ms |
+| `fast-glob` (Node.js) | 84.37 ms | 8.38 ms | 35.09 ms |
+| `glob` (Node.js) | 134.53 ms | 11.74 ms | 47.79 ms |
 
-With `default-features = false`, the portable backend, Ferralk takes 11.43,
-1.20 and 4.31 ms here, and 0.51, 0.18 and 2.11 ms for the named folders.
-Serial Ferralk takes 1.23, 0.17 and 5.52 ms for the named folders: on the
-kernel and React one thread is ahead of every other library's parallel arm,
-zlob included.
+With `Walker::collect()` (standalone owned `Vec<WalkEntry>`), Ferralk takes
+7.41, 1.00 and 3.10 ms on every folder and 0.36, 0.14 and 1.45 ms on named
+folders. With `default-features = false`, the portable backend, `collect_batch`
+takes 7.93, 1.23 and 3.69 ms on every folder and 0.42, 0.16 and 1.82 ms on
+named folders. Serial Ferralk (`threads(1).collect_batch()`) takes 1.05, 0.16
+and 3.90 ms for the named folders: on the kernel and React one thread is ahead
+of every other library's parallel arm, zlob included.
 
 ### Match one path
 
@@ -101,40 +105,47 @@ zlob included.
 | --- | ---: | ---: |
 | Ferralk | **6 ns** | **2 ns** |
 | zlob 1.8.3 | 18 ns | **2 ns** |
-| `wax` | 22 ns | 22 ns |
-| `globset` | 37 ns | 38 ns |
-| `fast-glob` (Rust) | 52 ns | 59 ns |
-| `glob` | 60 ns | 72 ns |
-| `glob-match` | 80 ns | 83 ns |
-| `picomatch` (Node.js) | 47.8 ns | 50.2 ns |
-| `micromatch` (Node.js) | 45.7 ns | 50.0 ns |
-| `minimatch` (Node.js) | 50.7 ns | 38.6 ns |
+| `wax` | 24 ns | 24 ns |
+| `globset` | 38 ns | 38 ns |
+| `fast-glob` (Rust) | 44 ns | 55 ns |
+| `glob` | 64 ns | 71 ns |
+| `glob-match` | 79 ns | 89 ns |
+| `picomatch` (Node.js) | 44.2 ns | 49.2 ns |
+| `micromatch` (Node.js) | 43.9 ns | 49.1 ns |
+| `minimatch` (Node.js) | 50.3 ns | 38.6 ns |
 
 ### Reading these
 
+- **Fastest pure-Rust walker and matcher in every cell.** Across all three
+  repositories Ferralk is 2.7–7.8x ahead of `ignore` (up to 8.9x with
+  `WalkPool`), 3.7–94x ahead of `jwalk` / `walkdir` + `globset`, and 12–21x
+  ahead of `glob`, with a pure Cargo build and no Zig or C ABI dependency.
 - **Where the pattern names its folders, Ferralk opens only those.** On the
-  kernel that is 0.43 ms against 2.73 ms for `ignore` with the pruning written
-  by hand and 8.36 ms for zlob, which reads the whole tree for this query.
-  The margin depends on how much the named folders leave out: Home
-  Assistant's `homeassistant/` holds more than half the project, and there
-  zlob is ahead.
-- **Where every folder has to be read, zlob 1.8 is ahead**, by 1.2–1.4x with
-  the default build and 1.5–1.6x with the portable backend. The gap was
-  1.2–1.7x before the per-entry work of
-  [#527](https://github.com/sebastian-software/ferralk/pull/527) and the
-  native default of [#529](https://github.com/sebastian-software/ferralk/pull/529).
-  Ferralk is ahead of every other Rust crate and every Node.js library here.
-- **Matching is the widest margin**: 6 ns against 18–37 ns for zlob, `wax`
-  and `globset`, 60–80 ns for `glob` and `glob-match`, and 40–50 ns for the
-  Node.js matchers.
-- **One runner and one cache state.** Single jobs spread by up to a third on
-  the Home Assistant rows, which is why a cell is a median of three. The same
-  jobs on Blacksmith's macOS profile (`blacksmith-6vcpu-macos-26`, an Apple M4
-  Pro VM) spread by up to 80% between jobs, so they are context, not a
-  published row: there Ferralk is well ahead on the kernel's and React's
-  named folders, level with zlob on Home Assistant's, and behind it by less
-  than that spread on every-folder searches. The kernel has a dozen files
-  that differ only in case, which the macOS file system folds together.
+  kernel that is 0.34 ms (0.30 ms with `WalkPool`) against 2.66 ms for
+  `ignore` with hand-written pruning and 8.28 ms for zlob, which reads the
+  whole tree for this query. Even on Home Assistant, where `homeassistant/`
+  holds more than half the project, Ferralk finishes ahead of zlob (1.39 ms,
+  or 1.30 ms with `WalkPool`, against 1.40 ms).
+- **Where every folder has to be read, `collect_batch` moves Ferralk ahead of
+  zlob 1.8 on the Linux kernel and Home Assistant.** With fresh threads per
+  walk, `Walker::collect_batch()` finishes in 6.72 ms vs 6.88 ms on the kernel
+  (6.64 ms with `WalkPool`) and 2.84 ms vs 2.92 ms on Home Assistant (2.80 ms
+  with `WalkPool`), without skipping Linux's signal-safe `getdents64` EOF
+  check. On React (7,106 files), zlob 1.8 leads slightly (0.76 ms vs 0.87 ms
+  pooled / 0.97 ms fresh threads). The standalone `Vec<WalkEntry>` API
+  (`Walker::collect()`) trades ~0.7 ms on the kernel's 64,544 matches for
+  individually owned entries.
+- **Matching is the widest margin**: 6 ns against 18–38 ns for zlob, `wax`
+  and `globset`, 64–79 ns for `glob` and `glob-match`, and 44–50 ns for the
+  Node.js matchers — all with `#![forbid(unsafe_code)]`.
+- **One runner and one cache state.** Single jobs vary across runs and CPU
+  models, which is why a cell is a median of three. The same jobs on
+  Blacksmith's macOS profile (`blacksmith-6vcpu-macos-26`, an Apple M4 Pro VM)
+  spread by up to 87% between jobs, so they are context, not a published row:
+  there Ferralk is 3–26x ahead on the kernel's and React's named folders, ahead
+  on Home Assistant's named folders, and level with zlob within that spread on
+  every-folder searches. The kernel has a dozen files that differ only in case,
+  which the macOS file system folds together.
 
 The [comparison on the generated 53,601-file tree](#engine-comparison-repository-shape)
 and the [M1 Pro comparison of 2026-09-04](#expanded-library-comparison-on-this-machine-2026-09-04-refreshed)

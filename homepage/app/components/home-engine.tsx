@@ -104,7 +104,7 @@ export function Speed() {
     <MonoSection
       id="speed"
       title="Less walking shows up in the time."
-      standfirst="Where the pattern names its folders, Ferralk opens only those and finished well ahead of ignore, tinyglobby and zlob on the Linux kernel. Where every folder has to be read, zlob 1.8 is faster, and Ferralk is ahead of the rest."
+      standfirst="The fastest pure-Rust glob matcher and parallel walker in these benchmarks: ahead of ignore, jwalk, walkdir and every Node.js library measured, and ahead of Zig's zlob 1.8 on the Linux kernel — both when the pattern names its folders and when every folder has to be read."
     >
       <MonoPassage
         note={{

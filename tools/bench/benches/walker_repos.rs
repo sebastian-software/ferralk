@@ -30,7 +30,7 @@ use std::{
 };
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use ferralk::{WalkOptions, Walker};
+use ferralk::{WalkOptions, WalkPool, Walker};
 use globset::{GlobSet, GlobSetBuilder};
 use ignore::{WalkBuilder, WalkState, overrides::OverrideBuilder};
 use jwalk::{Parallelism as JwalkParallelism, WalkDir as JwalkWalkDir};
@@ -106,10 +106,11 @@ fn repositories(c: &mut Criterion) {
             .count();
         println!("walker_repos {name}: {files} files");
 
+        let pool = WalkPool::new(THREADS);
         for query in &queries {
             let pattern = query.pattern.as_str();
             let set = globset(pattern);
-            let found = ferralk_walk(&root, pattern, THREADS);
+            let found = ferralk_batch(&root, pattern, THREADS);
             let agree = |arm: &str, count: usize| {
                 assert_eq!(
                     count, found,
@@ -117,7 +118,12 @@ fn repositories(c: &mut Criterion) {
                     query.name
                 );
             };
-            agree("ferralk serial", ferralk_walk(&root, pattern, 1));
+            agree(
+                "ferralk pool batch",
+                ferralk_pool_batch(&pool, &root, pattern, THREADS),
+            );
+            agree("ferralk collect", ferralk_walk(&root, pattern, THREADS));
+            agree("ferralk serial", ferralk_batch(&root, pattern, 1));
             agree("walkdir + globset", walkdir_globset(&root, &set));
             agree("jwalk + globset", jwalk_globset(&root, &set));
             agree("ignore overrides", ignore_parallel(&root, pattern, &[]));
@@ -137,10 +143,16 @@ fn repositories(c: &mut Criterion) {
 
             let id = |arm: &str| format!("{name}/{}/{arm}", query.name);
             group.bench_function(id("ferralk_parallel"), |benchmark| {
+                benchmark.iter(|| black_box(ferralk_batch(&root, pattern, THREADS)))
+            });
+            group.bench_function(id("ferralk_pool_parallel"), |benchmark| {
+                benchmark.iter(|| black_box(ferralk_pool_batch(&pool, &root, pattern, THREADS)))
+            });
+            group.bench_function(id("ferralk_collect_parallel"), |benchmark| {
                 benchmark.iter(|| black_box(ferralk_walk(&root, pattern, THREADS)))
             });
             group.bench_function(id("ferralk_serial"), |benchmark| {
-                benchmark.iter(|| black_box(ferralk_walk(&root, pattern, 1)))
+                benchmark.iter(|| black_box(ferralk_batch(&root, pattern, 1)))
             });
             group.bench_function(id("walkdir_serial_globset"), |benchmark| {
                 benchmark.iter(|| black_box(walkdir_globset(&root, &globset(pattern))))
@@ -166,6 +178,29 @@ fn repositories(c: &mut Criterion) {
         }
     }
     group.finish();
+}
+
+fn ferralk_batch(root: &Path, pattern: &str, threads: usize) -> usize {
+    Walker::new(root)
+        .threads(threads)
+        .include(pattern)
+        .expect("benchmark include is valid")
+        .options(WalkOptions::default().files_only(true))
+        .collect_batch()
+        .expect("benchmark walk succeeds")
+        .len()
+}
+
+fn ferralk_pool_batch(pool: &WalkPool, root: &Path, pattern: &str, threads: usize) -> usize {
+    pool.collect_batch(
+        Walker::new(root)
+            .threads(threads)
+            .include(pattern)
+            .expect("benchmark include is valid")
+            .options(WalkOptions::default().files_only(true)),
+    )
+    .expect("benchmark walk succeeds")
+    .len()
 }
 
 fn ferralk_walk(root: &Path, pattern: &str, threads: usize) -> usize {

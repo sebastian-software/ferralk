@@ -19,8 +19,10 @@ use crossbeam_deque::{Steal, Stealer, Worker};
 
 use super::{
     AncestorChain, CANCELLATION_STRIDE, DirectoryBackend, DirectoryEntryCheck, EntryCollector,
-    EntrySpare, EntryVisitor, ErrorPolicy, Listing, Verdict, WalkEntry, WalkError, WalkOperation,
-    WalkResult, Walker, check_directory_entry,
+    EntrySpare, EntryVisitor, ErrorPolicy, Listing, MAX_RETAINED_SCRATCH_BYTES, Verdict, WalkBatch,
+    WalkEntry, WalkError, WalkOperation, WalkResult, Walker,
+    batch::BatchShard,
+    check_directory_entry,
     classify::{
         DirectoryTask, EmittedEntry, EntryAction, RootTask, TraversalContext, classify_entry,
         rejected_by_extension,
@@ -41,6 +43,15 @@ pub(super) fn collect<B: DirectoryBackend + Sync>(
     let walker = Arc::new(walker);
     let shared = Arc::new(Shared::new(Arc::clone(&walker), backend, visitor));
     run(&walker, backend, shared)
+}
+
+pub(super) fn collect_batch<B: DirectoryBackend + Sync>(
+    walker: Walker,
+    backend: &B,
+) -> Result<WalkBatch, WalkError> {
+    let walker = Arc::new(walker);
+    let shared = Arc::new(Shared::new(Arc::clone(&walker), backend, None));
+    run_batch(&walker, backend, shared)
 }
 
 /// Runs the walk [`collect`] runs, but hands entries and kept errors to
@@ -80,6 +91,53 @@ fn attach_stop(shared: &Arc<Shared<'static>>, control: &StreamControl) {
     }));
 }
 
+/// Runs the initial lone phase on `caller`: builds root tasks, walks the first
+/// root, flushes remaining work into the scheduler, and drains alone until
+/// either the walk completes or the widening threshold unlocks helpers.
+///
+/// Returns `true` when helpers should join the walk, `false` when the walk
+/// finished (or stopped) on the caller thread alone.
+pub(crate) fn start_and_drain_alone<B: DirectoryBackend + Sync>(
+    walker: &Walker,
+    backend: &B,
+    shared: &Shared<'_>,
+    caller: &mut WorkerScratch,
+    use_pool_floor: bool,
+) -> bool {
+    if shared.should_stop() || walker.roots.is_empty() {
+        return false;
+    }
+    let Some(first_root) = walker.build_root_task(backend, 0) else {
+        shared.stop();
+        return false;
+    };
+    if !enqueue_remaining_roots(
+        shared,
+        (1..walker.roots.len()).map(|index| walker.build_root_task(backend, index)),
+    ) {
+        shared.stop();
+        return false;
+    }
+    catch_worker_panic(shared, || {
+        if !shared.should_stop() {
+            shared.coordinator.begin_task();
+            let _root_task = shared.coordinator.claim_task();
+            process_directory(
+                shared,
+                caller,
+                ParallelTask::from_root(first_root),
+                false,
+                None,
+            );
+        }
+    });
+    if shared.should_stop() {
+        return false;
+    }
+    caller.flush_into(&shared.scheduler);
+    catch_worker_panic(shared, || drain_alone(shared, caller, use_pool_floor)).unwrap_or(false)
+}
+
 fn run<B: DirectoryBackend + Sync>(
     walker: &Walker,
     backend: &B,
@@ -90,67 +148,7 @@ fn run<B: DirectoryBackend + Sync>(
     }
     let mut caller = WorkerScratch::new(0);
     let caller_slot = shared.coordinator.claim_caller_slot();
-
-    // The caller starts alone. Helpers are created only after the walk makes
-    // parallel directory work available, as required by ADR-0009. Build the
-    // first root for the caller and stream remaining roots directly into the
-    // shared scheduler one at a time (without staging a `Vec<RootTask>`) so
-    // multi-root walks keep startup memory low and widen as soon as
-    // `tree_is_worth_helpers()` is met.
-    if walker.roots.is_empty() {
-        drop(caller_slot);
-        return finish(shared, Vec::new());
-    }
-    let Some(first_root) = walker.build_root_task(backend, 0) else {
-        shared.stop();
-        drop(caller_slot);
-        return finish(shared, Vec::new());
-    };
-    if !enqueue_remaining_roots(
-        &shared,
-        (1..walker.roots.len()).map(|index| walker.build_root_task(backend, index)),
-    ) {
-        shared.stop();
-        drop(caller_slot);
-        return finish(shared, Vec::new());
-    }
-    catch_worker_panic(&shared, || {
-        if !shared.should_stop() {
-            shared.coordinator.begin_task();
-            let _root_task = shared.coordinator.claim_task();
-            process_directory(
-                &shared,
-                &mut caller,
-                ParallelTask::from_root(first_root),
-                None,
-            );
-        }
-    });
-
-    if shared.should_stop() {
-        drop(caller_slot);
-        let entries = caller.take_entries(&shared);
-        return finish(shared, entries);
-    }
-
-    // A walk that never crosses the floor never builds any of what follows.
-    // The caller keeps walking on its own queue instead, which is what a tree
-    // too small for a thread should cost: the spare deques, the stealer list,
-    // the two mutexes and `thread::scope` are all paid once per walk, and a
-    // twelve-file tree paid them to spawn nothing.
-    //
-    caller.flush_into(&shared.scheduler);
-
-    // Remaining roots sit in the shared scheduler alongside anything the first
-    // root uncovered — a walk that never widens drains every root on the caller
-    // thread, while one that crosses the floor widens immediately so helpers
-    // share remaining roots as well as subdirectories.
-    //
-    // Panics are caught here the way `run_worker` catches them, because this
-    // stands in for `run_worker` on the route that never widens.
-    let widened =
-        catch_worker_panic(&shared, || drain_alone(&shared, &mut caller)).unwrap_or(false);
-    if !widened {
+    if !start_and_drain_alone(walker, backend, &shared, &mut caller, false) {
         drop(caller_slot);
         let entries = caller.take_entries(&shared);
         return finish(shared, entries);
@@ -174,13 +172,13 @@ fn run<B: DirectoryBackend + Sync>(
     let idle = Mutex::new(spare);
     let shards = Mutex::new(Vec::new());
 
-    let mut entries = thread::scope(|scope| {
+    let entries = thread::scope(|scope| {
         let pool = HelperPool {
             scope,
             shared: &shared,
             stealers: &stealers,
             idle: &idle,
-            shards: &shards,
+            shards: ShardCollector::Entries(&shards),
         };
         let _ = pool.grow();
         run_worker_catching_panics(pool, &mut caller);
@@ -192,10 +190,66 @@ fn run<B: DirectoryBackend + Sync>(
     drop(stealers);
     drop(idle);
     drop(caller);
-    // The scope joined every helper, so the shards are complete. Panics are
-    // captured inside each worker and cannot bypass the shared cancellation
-    // state, so no join here can observe one.
+    let collected_shards = std::mem::take(&mut *lock(&shards));
+    let entries = merge_entry_shards(entries, collected_shards);
+    drop(caller_slot);
+    finish(shared, entries)
+}
+
+fn run_batch<B: DirectoryBackend + Sync>(
+    walker: &Walker,
+    backend: &B,
+    shared: Arc<Shared<'_>>,
+) -> Result<WalkBatch, WalkError> {
+    if shared.should_stop() {
+        return finish_batch(shared, Vec::new());
+    }
+    let mut caller = WorkerScratch::new(0);
+    let caller_slot = shared.coordinator.claim_caller_slot();
+    if !start_and_drain_alone(walker, backend, &shared, &mut caller, false) {
+        drop(caller_slot);
+        let shard = caller.take_batch_shard();
+        return finish_batch(shared, vec![shard]);
+    }
+    shared.coordinator.widen();
+
+    let mut spare = (1..walker.threads.max(1))
+        .map(WorkerScratch::new)
+        .collect::<Vec<_>>();
+    let mut stealers = Vec::with_capacity(spare.len() + 1);
+    stealers.push(caller.queue.stealer());
+    stealers.extend(spare.iter().map(|worker| worker.queue.stealer()));
+    spare.reverse();
+    let idle = Mutex::new(spare);
+    let shards = Mutex::new(Vec::new());
+
+    let caller_shard = thread::scope(|scope| {
+        let pool = HelperPool {
+            scope,
+            shared: &shared,
+            stealers: &stealers,
+            idle: &idle,
+            shards: ShardCollector::Batch(&shards),
+        };
+        let _ = pool.grow();
+        run_worker_catching_panics(pool, &mut caller);
+        caller.take_batch_shard()
+    });
+    drop(stealers);
+    drop(idle);
+    drop(caller);
     let mut collected_shards = std::mem::take(&mut *lock(&shards));
+    if !caller_shard.is_empty() {
+        collected_shards.push(caller_shard);
+    }
+    drop(caller_slot);
+    finish_batch(shared, collected_shards)
+}
+
+pub(crate) fn merge_entry_shards(
+    mut entries: Vec<WalkEntry>,
+    mut collected_shards: Vec<Vec<WalkEntry>>,
+) -> Vec<WalkEntry> {
     if !collected_shards.is_empty() {
         if let Some((largest, _)) = collected_shards
             .iter()
@@ -211,8 +265,13 @@ fn run<B: DirectoryBackend + Sync>(
             entries.extend(shard);
         }
     }
-    drop(caller_slot);
-    finish(shared, entries)
+    entries
+}
+
+#[derive(Clone, Copy)]
+enum ShardCollector<'a> {
+    Entries(&'a Mutex<Vec<Vec<WalkEntry>>>),
+    Batch(&'a Mutex<Vec<BatchShard>>),
 }
 
 /// Hands out the helper slots of one walk. Any worker may grow the pool, so a
@@ -224,7 +283,7 @@ struct HelperPool<'scope, 'env> {
     shared: &'env Arc<Shared<'env>>,
     stealers: &'env [Stealer<ParallelTask>],
     idle: &'env Mutex<Vec<WorkerScratch>>,
-    shards: &'env Mutex<Vec<Vec<WalkEntry>>>,
+    shards: ShardCollector<'env>,
 }
 
 /// Queued directories that make a pool worth starting, once the tree has shown
@@ -424,9 +483,19 @@ impl<'scope, 'env> HelperPool<'scope, 'env> {
                     .spawned_workers
                     .fetch_max(scratch.index + 1, Ordering::Release);
                 run_worker_catching_panics(self, &mut scratch);
-                let shard = scratch.take_entries(self.shared);
-                if !shard.is_empty() {
-                    lock(self.shards).push(shard);
+                match self.shards {
+                    ShardCollector::Entries(shards) => {
+                        let shard = scratch.take_entries(self.shared);
+                        if !shard.is_empty() {
+                            lock(shards).push(shard);
+                        }
+                    }
+                    ShardCollector::Batch(shards) => {
+                        let shard = scratch.take_batch_shard();
+                        if !shard.is_empty() {
+                            lock(shards).push(shard);
+                        }
+                    }
                 }
             });
         match spawn {
@@ -441,7 +510,10 @@ impl<'scope, 'env> HelperPool<'scope, 'env> {
     }
 }
 
-fn finish(shared: Arc<Shared>, mut entries: Vec<WalkEntry>) -> Result<WalkResult, WalkError> {
+pub(crate) fn finish(
+    shared: Arc<Shared<'_>>,
+    mut entries: Vec<WalkEntry>,
+) -> Result<WalkResult, WalkError> {
     if let Some(payload) = lock(&shared.panic).take() {
         resume_unwind(payload);
     }
@@ -458,6 +530,24 @@ fn finish(shared: Arc<Shared>, mut entries: Vec<WalkEntry>) -> Result<WalkResult
     })
 }
 
+pub(crate) fn finish_batch(
+    shared: Arc<Shared<'_>>,
+    shards: Vec<BatchShard>,
+) -> Result<WalkBatch, WalkError> {
+    if let Some(payload) = lock(&shared.panic).take() {
+        resume_unwind(payload);
+    }
+    if let Some(error) = lock(&shared.abort_error).take() {
+        return Err(error);
+    }
+    Ok(WalkBatch::from_shards(
+        &shared.walker,
+        shards,
+        std::mem::take(&mut *lock(&shared.errors)),
+        shared.should_stop(),
+    ))
+}
+
 /// What [`Shared::emit`] tells its caller to do after asking the visitor.
 enum EmitOutcome {
     /// The entry's subtree may be walked and the current listing continues.
@@ -468,8 +558,8 @@ enum EmitOutcome {
     Stop,
 }
 
-struct Shared<'backend> {
-    walker: Arc<Walker>,
+pub(crate) struct Shared<'backend> {
+    pub(crate) walker: Arc<Walker>,
     /// The caller's per-entry filter, run on whichever worker produced the
     /// entry. `None` for plain `collect()` and `stream_parallel()`, which keep
     /// every entry without calling through a trait object.
@@ -492,7 +582,7 @@ struct Shared<'backend> {
     backend: &'backend (dyn DirectoryBackend + Sync),
     scheduler: Scheduler<ParallelTask>,
     /// Task accounting, worker slots and the parking protocol.
-    coordinator: Coordinator,
+    pub(crate) coordinator: Coordinator,
     /// Caller-controlled external cancellation. Internal shutdown is always
     /// represented by `stopped`, so one walk cannot poison a shared token.
     cancellation: Option<super::CancellationToken>,
@@ -502,10 +592,10 @@ struct Shared<'backend> {
     /// started. Helpers are an optimization (ADR-0009), so the walk goes on
     /// with the workers it has; this stops later directory boundaries from
     /// polling `work_seen` / `active_workers` or retrying refused spawns.
-    helpers_capped: AtomicBool,
+    pub(crate) helpers_capped: AtomicBool,
     /// Number of workers whose stealers occupy the active prefix of
     /// `HelperPool::stealers` (starts at 1 for the caller at index 0).
-    spawned_workers: AtomicUsize,
+    pub(crate) spawned_workers: AtomicUsize,
     panic: Mutex<Option<Box<dyn Any + Send + 'static>>>,
     /// Where a streaming walk sends its entries and kept errors. `None` for
     /// `collect()` and `visit()`, which retain them for the `WalkResult`.
@@ -513,7 +603,7 @@ struct Shared<'backend> {
 }
 
 impl<'backend> Shared<'backend> {
-    fn new(
+    pub(crate) fn new(
         walker: Arc<Walker>,
         backend: &'backend (dyn DirectoryBackend + Sync),
         visitor: Option<EntryVisitor<'backend>>,
@@ -566,7 +656,7 @@ impl<'backend> Shared<'backend> {
             || work >= HELPER_LISTING_FLOOR
     }
 
-    fn should_stop(&self) -> bool {
+    pub(crate) fn should_stop(&self) -> bool {
         self.cancellation
             .as_ref()
             .is_some_and(super::CancellationToken::is_cancelled)
@@ -736,7 +826,7 @@ impl<'backend> Shared<'backend> {
     }
 }
 
-struct WorkerScratch {
+pub(crate) struct WorkerScratch {
     /// Position of this worker's stealer in the shared stealer list, so the
     /// idle scan can start next door and skip its own queue.
     index: usize,
@@ -793,7 +883,7 @@ fn enqueue_remaining_roots(
 /// Rare variants — a root carrying ancestor ignore-read errors and a wide
 /// listing's continuation — live behind a pointer so error-free roots and
 /// subdirectories pay zero extra bytes or locking.
-enum ParallelTask {
+pub(crate) enum ParallelTask {
     Directory(DirectoryTask),
     RootWithIgnoreErrors(Box<RootTask>),
     Continuation(Box<Continuation>),
@@ -812,7 +902,7 @@ impl ParallelTask {
 /// The unvisited tail of a wide directory listing. It lets the serial route
 /// make already-discovered child directories available to helpers without
 /// reopening the directory or its ignore files.
-struct Continuation {
+pub(crate) struct Continuation {
     path: PathBuf,
     depth: usize,
     root: usize,
@@ -823,7 +913,7 @@ struct Continuation {
 }
 
 impl WorkerScratch {
-    fn new(index: usize) -> Self {
+    pub(crate) fn new(index: usize) -> Self {
         Self {
             index,
             // Depth-first local work keeps a freshly listed directory close to
@@ -844,11 +934,39 @@ impl WorkerScratch {
         }
     }
 
-    fn take_entries(&mut self, shared: &Shared) -> Vec<WalkEntry> {
+    pub(crate) fn stealer(&self) -> Stealer<ParallelTask> {
+        self.queue.stealer()
+    }
+
+    pub(crate) fn take_entries(&mut self, shared: &Shared) -> Vec<WalkEntry> {
         if shared.visitor.is_none() && shared.sink.is_none() {
             self.collector.materialize(&shared.walker)
         } else {
             std::mem::take(&mut self.entries)
+        }
+    }
+
+    pub(crate) fn take_batch_shard(&mut self) -> BatchShard {
+        self.collector.take_batch_shard()
+    }
+
+    /// Resets transient per-walk state while keeping warm buffer capacities
+    /// below [`MAX_RETAINED_SCRATCH_BYTES`] for reuse across [`crate::WalkPool`]
+    /// walks.
+    pub(crate) fn reset_for_reuse(&mut self) {
+        while self.queue.pop().is_some() {}
+        self.entries.clear();
+        self.collector.clear();
+        self.pending_dirs.clear();
+        self.listing.clear();
+        self.listing.shrink_if_oversized();
+        self.path.clear();
+        if self.path.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.path.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
+        }
+        self.glob_bytes.clear();
+        if self.glob_bytes.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            self.glob_bytes.shrink_to(MAX_RETAINED_SCRATCH_BYTES);
         }
     }
 
@@ -857,6 +975,28 @@ impl WorkerScratch {
             scheduler.push(task);
         }
     }
+}
+
+pub(crate) fn run_pooled_worker(
+    shared: &Shared,
+    stealers: &[Stealer<ParallelTask>],
+    worker: &mut WorkerScratch,
+) {
+    catch_worker_panic(shared, || {
+        while let Some(mut directory) = next_task(shared, worker, stealers) {
+            let _task = shared.coordinator.claim_task();
+            loop {
+                if shared.should_stop() {
+                    break;
+                }
+                let next_local = process_directory(shared, worker, directory, true, None);
+                match next_local {
+                    Some(next) => directory = next,
+                    None => break,
+                }
+            }
+        }
+    });
 }
 
 fn run_worker_catching_panics(pool: HelperPool<'_, '_>, worker: &mut WorkerScratch) {
@@ -882,19 +1022,21 @@ fn catch_worker_panic<T>(shared: &Shared, work: impl FnOnce() -> T) -> Option<T>
 /// helper and there is work queued for one to take, `false` when the tree ran
 /// out first and no thread was ever needed.
 ///
-/// The floor is checked at the same two moments [`HelperPool::grow`] is called
-/// on the parallel route — before the first directory and after every one —
-/// so the two routes decide to widen on exactly the same evidence. Queued work
-/// is required as well, which is the condition the eager route applied once
-/// after the root: a helper with nothing to steal is a thread spent on joining
-/// itself.
-fn drain_alone(shared: &Shared, caller: &mut WorkerScratch) -> bool {
+/// When `use_pool_floor` is `true`, helpers are already alive in a
+/// [`crate::WalkPool`] and waking them costs only a condvar signal, so widening
+/// starts as soon as two directories are queued.
+fn drain_alone(shared: &Shared, caller: &mut WorkerScratch, use_pool_floor: bool) -> bool {
     loop {
         if shared.should_stop() {
             return false;
         }
         let has_work = !caller.queue.is_empty() || !shared.scheduler.is_empty();
-        if has_work && shared.tree_is_worth_helpers() {
+        let worth_helpers = if use_pool_floor {
+            shared.coordinator.pending() >= 2
+        } else {
+            shared.tree_is_worth_helpers()
+        };
+        if has_work && worth_helpers {
             return true;
         }
         let Some(directory) = caller
@@ -905,7 +1047,7 @@ fn drain_alone(shared: &Shared, caller: &mut WorkerScratch) -> bool {
             return false;
         };
         let _task = shared.coordinator.claim_task();
-        process_directory(shared, caller, directory, None);
+        process_directory(shared, caller, directory, false, None);
     }
 }
 
@@ -917,7 +1059,7 @@ fn run_worker(pool: HelperPool<'_, '_>, worker: &mut WorkerScratch) {
             if shared.should_stop() {
                 break;
             }
-            let next_local = process_directory(shared, worker, directory, Some(pool));
+            let next_local = process_directory(shared, worker, directory, true, Some(pool));
             // The directory may have opened the tree up, so re-check whether
             // the walk can use more of the configured thread budget.
             let _ = pool.grow();
@@ -1015,9 +1157,10 @@ fn process_directory(
     shared: &Shared,
     worker: &mut WorkerScratch,
     task: ParallelTask,
+    widened: bool,
     pool: Option<HelperPool<'_, '_>>,
 ) -> Option<ParallelTask> {
-    let next_local = walk_directory(shared, worker, task, pool);
+    let next_local = walk_directory(shared, worker, task, widened, pool);
     if let Some(sink) = &shared.sink
         && !shared.flush_stream(sink, worker)
     {
@@ -1147,6 +1290,7 @@ fn walk_directory(
     shared: &Shared,
     worker: &mut WorkerScratch,
     task: ParallelTask,
+    widened: bool,
     pool: Option<HelperPool<'_, '_>>,
 ) -> Option<ParallelTask> {
     worker.pending_dirs.clear();
@@ -1296,7 +1440,7 @@ fn walk_directory(
             worker.pending_dirs.clear();
             return None;
         }
-        let next_local = flush_pending_dirs(shared, worker, pool.is_some());
+        let next_local = flush_pending_dirs(shared, worker, widened);
         let listing = std::mem::take(&mut worker.listing);
         shared.schedule_shared(ParallelTask::Continuation(Box::new(Continuation {
             path,
@@ -1327,7 +1471,7 @@ fn walk_directory(
         }
     }
     worker.listing.shrink_if_oversized();
-    flush_pending_dirs(shared, worker, pool.is_some())
+    flush_pending_dirs(shared, worker, widened)
 }
 
 /// Carries out what classification decided about one entry. The entry's path
@@ -2922,6 +3066,7 @@ mod tests {
             &shared,
             &mut scratch,
             super::ParallelTask::Directory(root_task),
+            false,
             None,
         );
         assert_eq!(
