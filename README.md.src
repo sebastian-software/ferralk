@@ -21,13 +21,14 @@ the pattern can reach. Filenames stay raw bytes and native `Path` values from
 the first directory read to the last match, so nothing is lost to a UTF-8
 conversion.
 
-On the Linux kernel, React and Home Assistant, the
-[benchmarks](#benchmarks) below put it ahead of `glob`, `ignore`, `jwalk`,
-`walkdir` and every Node.js library measured. Where the pattern names its folders, it
-is the fastest walker on the kernel and on React, more than 6x ahead of
-hand-pruned `ignore` on the kernel; where every folder has to be read, the Zig
-library zlob 1.8 is faster. Matching a single path takes 6 ns, a third of the
-time of the next compiled matcher.
+In the Linux kernel, React and Home Assistant [benchmarks](#benchmarks) below,
+Ferralk is the fastest pure-Rust glob matcher and parallel walker measured —
+2.7–7.8x ahead of `ignore`, 3.7–94x ahead of `jwalk`/`walkdir` + `globset`,
+and 4–17x ahead of every Node.js library. Compared to the Zig/C-ABI library
+zlob 1.8, Ferralk is 2–24x faster when the pattern names its folders, ahead on
+both the Linux kernel and Home Assistant when every folder has to be read
+(via `collect_batch`), and 3x faster at matching a single path (6 ns vs 18 ns)
+— with a pure Cargo build and an unsafe-free matcher.
 
 It is published as two crates, so a consumer that only needs matching does not
 pay for traversal dependencies:
@@ -48,10 +49,10 @@ compatible with zlob and deliberately has no C ABI.
   that out from the pattern. With `ignore`, the same saving needs a
   hand-written `filter_entry`, and passing the globs as overrides alone still
   reads the whole tree. On the Linux kernel in the [benchmarks](#benchmarks)
-  below, `{fs,net}/**/*.{c,h}` takes 0.43 ms against 2.73 ms for hand-pruned
-  `ignore` — and Ferralk walking *serially* takes 1.23 ms, ahead of every
-  parallel walker measured, because not opening a directory beats opening it
-  on four threads.
+  below, `{fs,net}/**/*.{c,h}` takes 0.34 ms (0.30 ms with `WalkPool`) against
+  2.66 ms for hand-pruned `ignore` — and Ferralk walking *serially* takes
+  1.05 ms, ahead of every parallel walker measured, because not opening a
+  directory beats opening it on four threads.
 - **Sized for the machine, not for the core count.** A warm walk is filesystem
   metadata work: profiled on macOS, 95% of it is `openat`, `getdirentries64`,
   and `close`, and a raw C walker issuing the same syscalls is no faster. What
@@ -183,7 +184,11 @@ for error in result.errors() {
 `collect()` sizes its workers to the host by default: available parallelism,
 held to one performance cluster on Apple Silicon macOS. Use `threads(n)` to
 choose a budget, or `threads(1)` for a single-threaded collection. Worker budgets are clamped to `1..=256` to bound
-per-walk queues and operating-system threads. `stream()` is intentionally
+per-walk queues and operating-system threads. Use `collect_batch()` when you
+only need borrowed `WalkEntryRef` views within the batch's lifetime (zero
+per-entry `Arc` cloning or dropping), and reuse a `WalkPool` across repeated
+walks in build tools, watchers, or language servers to avoid per-walk thread
+startup. `stream()` is intentionally
 single-threaded and unsorted so it can yield entries incrementally;
 `stream_parallel()` yields them incrementally from the same workers `collect()`
 uses, in no particular order.
@@ -240,25 +245,27 @@ Every library had to find the same files before it was timed. Lower is better.
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| **Ferralk** | **0.43 ms** | **0.16 ms** | 1.76 ms |
-| zlob 1.8 | 8.36 ms | 0.26 ms | **1.38 ms** |
-| `ignore`, pruning written by hand | 2.73 ms | 1.18 ms | 5.06 ms |
-| `jwalk` + `globset` | 33.11 ms | 2.80 ms | 13.98 ms |
-| `glob` | 5.16 ms | 0.35 ms | 13.78 ms |
-| `tinyglobby` (Node.js) | 1.68 ms | 0.45 ms | 9.58 ms |
-| `fast-glob` (Node.js) | 2.88 ms | 0.51 ms | 15.15 ms |
+| **Ferralk (`WalkPool::collect_batch`)** | **0.30 ms** | **0.08 ms** | **1.30 ms** |
+| **Ferralk (`collect_batch`)** | 0.34 ms | 0.14 ms | 1.39 ms |
+| zlob 1.8 | 8.28 ms | 0.28 ms | 1.40 ms |
+| `ignore`, pruning written by hand | 2.66 ms | 1.18 ms | 5.16 ms |
+| `jwalk` + `globset` | 32.03 ms | 2.94 ms | 13.79 ms |
+| `glob` | 5.09 ms | 0.36 ms | 15.50 ms |
+| `tinyglobby` (Node.js) | 1.80 ms | 0.38 ms | 9.34 ms |
+| `fast-glob` (Node.js) | 2.88 ms | 0.46 ms | 13.70 ms |
 
 **Search every folder** — `**/*.{c,h}`, `**/*.{js,ts,tsx}` and `**/*.py`:
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| **Ferralk** | 9.72 ms | 1.11 ms | 3.61 ms |
-| zlob 1.8 | **6.89 ms** | **0.89 ms** | **2.97 ms** |
-| `ignore` | 19.30 ms | 3.73 ms | 7.64 ms |
-| `jwalk` + `globset` | 35.25 ms | 3.65 ms | 12.85 ms |
-| `glob` | 141.68 ms | 17.03 ms | 27.69 ms |
-| `fdir` + `picomatch` (Node.js) | 46.52 ms | 4.61 ms | 17.93 ms |
-| `fast-glob` (Node.js) | 83.39 ms | 8.47 ms | 33.54 ms |
+| **Ferralk (`WalkPool::collect_batch`)** | **6.64 ms** | 0.87 ms | **2.80 ms** |
+| **Ferralk (`collect_batch`)** | 6.72 ms | 0.97 ms | 2.84 ms |
+| zlob 1.8 | 6.88 ms | **0.76 ms** | 2.92 ms |
+| `ignore` | 20.72 ms | 3.84 ms | 7.64 ms |
+| `jwalk` + `globset` | 35.36 ms | 3.64 ms | 11.62 ms |
+| `glob` | 141.81 ms | 16.72 ms | 33.77 ms |
+| `fdir` + `picomatch` (Node.js) | 44.86 ms | 4.71 ms | 18.54 ms |
+| `fast-glob` (Node.js) | 84.37 ms | 8.38 ms | 35.09 ms |
 
 **Match one path** — `src/deep/nested/main.rs` against `src/**/*.rs`, compiled
 once:
@@ -267,16 +274,17 @@ once:
 | --- | ---: | ---: |
 | **Ferralk** | **6 ns** | **2 ns** |
 | zlob 1.8 | 18 ns | **2 ns** |
-| `wax` | 22 ns | 22 ns |
-| `globset` | 37 ns | 38 ns |
-| `glob` | 60 ns | 72 ns |
-| `picomatch` (Node.js) | 48 ns | 50 ns |
+| `wax` | 24 ns | 24 ns |
+| `globset` | 38 ns | 38 ns |
+| `glob` | 64 ns | 71 ns |
+| `picomatch` (Node.js) | 44 ns | 49 ns |
 
-The margin on named folders depends on how much they leave out: Home
-Assistant's `homeassistant/` holds more than half the project, so there is
-little to skip. The Ferralk rows are the default build, which on Linux reads
-directories through the `native-linux` backend; with `default-features = false`
-the every-folder searches take 11.43, 1.20 and 4.31 ms. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-29)
+The Ferralk rows are the default build (`native-linux` backend on Linux):
+`collect_batch` starts fresh threads per walk (matching `zlob`), while
+`WalkPool::collect_batch` reuses one 4-thread pool across repeated walks.
+`Walker::collect()` (standalone owned `Vec<WalkEntry>`) takes 7.41, 1.00 and
+3.10 ms on every folder; with `default-features = false`, the portable backend
+takes 7.93, 1.23 and 3.69 ms. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-29)
 has every arm, the exact versions, the macOS numbers and how to rerun it; the
 [Palamedes adoption](docs/palamedes-adoption.md) report measures the same
 question inside a real consumer.

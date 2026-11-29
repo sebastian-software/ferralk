@@ -102,9 +102,9 @@
   "speed": {
     "measured": {
       "date": "2026-11-29",
-      "machine": "4-vCPU Intel Xeon Linux runner",
+      "machine": "4-vCPU AMD EPYC Linux runner",
       "ferralk": "1.2.1",
-      "revision": "bb0a631",
+      "revision": "bb90fc7",
       "threads": 4,
       "repository": {
         "label": "Linux kernel",
@@ -119,21 +119,21 @@
       {
         "id": "roots",
         "unit": "ms",
-        "ferralk": 0.43,
+        "ferralk": 0.34,
         "rows": [
-          { "id": "ignore", "label": "ignore", "value": 2.73, "ratio": 6.35 },
-          { "id": "tinyglobby", "label": "tinyglobby", "value": 1.68, "ratio": 3.91 },
-          { "id": "zlob", "label": "zlob", "value": 8.36, "ratio": 19.44 }
+          { "id": "ignore", "label": "ignore", "value": 2.66, "ratio": 7.82 },
+          { "id": "tinyglobby", "label": "tinyglobby", "value": 1.8, "ratio": 5.29 },
+          { "id": "zlob", "label": "zlob", "value": 8.28, "ratio": 24.35 }
         ]
       },
       {
         "id": "tree",
         "unit": "ms",
-        "ferralk": 9.72,
+        "ferralk": 6.72,
         "rows": [
-          { "id": "zlob", "label": "zlob", "value": 6.89, "ratio": 0.71 },
-          { "id": "ignore", "label": "ignore", "value": 19.3, "ratio": 1.99 },
-          { "id": "tinyglobby", "label": "tinyglobby", "value": 52.32, "ratio": 5.38 }
+          { "id": "zlob", "label": "zlob", "value": 6.88, "ratio": 1.02 },
+          { "id": "ignore", "label": "ignore", "value": 20.72, "ratio": 3.08 },
+          { "id": "tinyglobby", "label": "tinyglobby", "value": 52.2, "ratio": 7.77 }
         ]
       },
       {
@@ -142,8 +142,8 @@
         "ferralk": 6,
         "rows": [
           { "id": "zlob", "label": "zlob", "value": 18, "ratio": 3 },
-          { "id": "globset", "label": "globset", "value": 37, "ratio": 6.17 },
-          { "id": "picomatch", "label": "picomatch", "value": 47.8, "ratio": 7.97 }
+          { "id": "globset", "label": "globset", "value": 38, "ratio": 6.33 },
+          { "id": "picomatch", "label": "picomatch", "value": 44.2, "ratio": 7.37 }
         ]
       }
     ]
