@@ -5,6 +5,7 @@
 
 ### Features
 
+* **homepage:** add build-time Rust syntax highlighting and label 1.3.0 benchmarks ([#538](https://github.com/sebastian-software/ferralk/issues/538)) ([fe63df4](https://github.com/sebastian-software/ferralk/commit/fe63df42efcc8dd0cf8749fd47e4de914a80cbf3))
 * **msrv:** bump MSRV to 1.98 per ADR-0004 ([#511](https://github.com/sebastian-software/ferralk/issues/511)) ([35e9a24](https://github.com/sebastian-software/ferralk/commit/35e9a247ccdebcdd58c2d8f07fb49ce0d1015bb9)), closes [#500](https://github.com/sebastian-software/ferralk/issues/500)
 * **walker:** add arena-backed WalkBatch and reusable WalkPool APIs ([#537](https://github.com/sebastian-software/ferralk/issues/537)) ([0468f1a](https://github.com/sebastian-software/ferralk/commit/0468f1af345682263000937b68b25e6b6cf98712))
 * **walker:** keep traversal on each root filesystem ([#477](https://github.com/sebastian-software/ferralk/issues/477)) ([c257330](https://github.com/sebastian-software/ferralk/commit/c257330892229ef8578d744ebd531e628691e6a1))
