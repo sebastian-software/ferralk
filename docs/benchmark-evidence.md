@@ -29,7 +29,7 @@ harness's `--repos` mode. Lower is better.
 | | |
 | --- | --- |
 | Runner | Blacksmith `blacksmith-4vcpu-ubuntu-2404`: 4 vCPU AMD EPYC under KVM, Linux 6.6, ext4 |
-| Ferralk version | 1.2.1 at `bb90fc7`, the default build of that revision (`native-linux` backend, the Linux default since the ADR-0010 amendment of 2026-11-29); not yet released |
+| Ferralk version | 1.3.0 at `bb90fc7`, the default build of that revision (`native-linux` backend, the Linux default since the ADR-0010 amendment of 2026-11-29); not yet released |
 | Toolchains | rustc 1.99.1, release profile; Node.js 26.13.1 |
 | Rust libraries | zlob 1.8.3, `ignore` 0.4.35, `jwalk` 0.9.0, `globset` 0.4.22, `walkdir` 2.5.1, `wax` 0.7.0, `glob` 0.3.4, `glob-match` 0.2.1 |
 | Node.js libraries | `tinyglobby` 0.2.17, `fast-glob` 3.3.3, `glob` 14.0.6, `fdir` 6.5.0 + `picomatch` 4.0.7, `micromatch` 4.0.8, `minimatch` 11.0.9 |

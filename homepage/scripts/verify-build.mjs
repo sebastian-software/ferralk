@@ -49,6 +49,9 @@ function verifyHomepage(html) {
   if (!html.includes('data-product="ferralk"')) {
     throw new Error("The homepage opening should show Ferralk's own instrument.");
   }
+  if (!/<ol class="fk-lines fk-code">[\s\S]*?<span style="color:#/i.test(html)) {
+    throw new Error("The homepage's Rust walk specimen must render syntax-highlighted tokens.");
+  }
 }
 
 /** Documentation pages read in the Monografie reading layout inside Ardo's shell. */
@@ -64,6 +67,11 @@ function verifyDocsPages(pages) {
       'class="mono-prose"',
     ]) {
       if (!html.includes(fragment)) throw new Error(`${page} is missing ${fragment}.`);
+    }
+    if (html.includes("language-rust,")) {
+      throw new Error(
+        `${page} rendered an unnormalized rustdoc fence instead of highlighting Rust.`,
+      );
     }
   }
 }

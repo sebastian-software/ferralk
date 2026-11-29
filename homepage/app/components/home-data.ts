@@ -1,12 +1,18 @@
 import { family } from "ferramenta-family/registry";
 
 import homeSamples from "../data/home-samples.json";
+import walkCodeData from "../data/walk-code.json";
+
+export type HighlightedToken = { color: string; text: string };
+export type HighlightedLine = { indent: number; tokens: HighlightedToken[] };
 
 /* Everything the homepage shows is generated, never edited by hand: the
    specimens and speed figures in app/data/home-samples.json
    (scripts/render-home-samples.mjs), the corpus counts in app/data/corpus.json
+   and highlighted Rust queries in app/data/walk-code.json
    (scripts/write-site-data.mjs, at build time). */
 export const samples = homeSamples;
+export const walkCode: Record<string, HighlightedLine[]> = walkCodeData;
 export { default as corpus } from "../data/corpus.json";
 
 /** The crate version that rendered the specimens. */

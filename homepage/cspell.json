@@ -23,9 +23,11 @@
     "globset",
     "extglob",
     "Ferra",
+    "Ferriki",
     "globwalk",
     "jwalk",
     "Monografie",
+    "rustdoc",
     "walkdir"
   ]
 }
