@@ -59,81 +59,86 @@ const query = (id) => walk.queries.find((entry) => entry.id === id);
 assert.equal(query("scoped")?.errors.length, 0, "The scoped walk should never open pgdata.");
 assert.equal(query("unscoped")?.errors.length, 1, "The broad walk should report pgdata.");
 
-// The speed comparison: the published M1 Pro tables, as times relative to
-// Ferralk within the same table.
+// The speed comparison: the current comparison in docs/benchmark-evidence.md,
+// as times relative to Ferralk. The chart shows the Linux kernel, the largest
+// of the three repositories; the evidence page has all three.
 const evidence = await readFile(repository("docs/benchmark-evidence.md"), "utf8");
-const expanded = evidence.split("## Expanded library comparison on this machine, ")[1];
-assert(expanded, "The expanded library comparison is missing.");
-const date = /^(\d{4}-\d{2}-\d{2})/.exec(expanded)?.[1];
+const current = evidence.split("\n## Current comparison, ")[1]?.split("\n## ")[0];
+assert(current, "The current comparison is missing from the benchmark evidence.");
+const date = /^(\d{4}-\d{2}-\d{2})/.exec(current)?.[1];
 const hostRow = (name) => {
   const prefix = `| ${name} | `;
-  const row = expanded
+  const row = current
     .split("\n")
     .find((line) => line.startsWith(prefix))
     ?.slice(prefix.length, -2);
-  assert(row, `The benchmark host table has no ${name} row.`);
+  assert(row, `The comparison's host table has no ${name} row.`);
   return row;
 };
-const machine = /Apple M\d[^,]*/.exec(hostRow("Host"))?.[0];
-const measuredVersion = /^(\S+),/.exec(hostRow("Ferralk version"))?.[1];
-const revision = /`([0-9a-f]{7,})`/.exec(hostRow("Benchmark revision"))?.[1];
-assert(date && machine && measuredVersion && revision, "The benchmark host table is incomplete.");
-const fixture = /^([\d,]+) files, ([\d,]+) TypeScript sources/.exec(hostRow("Fixture"));
+const runner = /^Blacksmith `[^`]+`: (\d+) vCPU ([^,]+) under KVM,/.exec(hostRow("Runner"));
+const measuredVersion = /^(\S+) at/.exec(hostRow("Ferralk version"))?.[1];
+const revision = /`([0-9a-f]{7,})`/.exec(hostRow("Ferralk version"))?.[1];
 const threads = /^(\d+) for every/.exec(hostRow("Threads"))?.[1];
-assert(fixture && threads, "The benchmark fixture or thread count is missing.");
+assert(date && runner && measuredVersion && revision && threads, "The host table is incomplete.");
 const count = (text) => Number(text.replaceAll(",", ""));
 
-/** A Markdown table under a heading, as rows of plain cells. */
-function table(heading, text = expanded) {
-  const section = text.split(`${heading}\n`)[1];
-  assert(section, `The benchmark evidence has no "${heading}" section.`);
+/** A Markdown table under a heading, as rows of plain cells after the header. */
+function table(heading) {
+  const section = current.split(`${heading}\n`)[1];
+  assert(section, `The current comparison has no "${heading}" section.`);
   const lines = section.split("\n");
   const start = lines.findIndex((line) => line.startsWith("|"));
   const end = lines.findIndex((line, index) => index > start && !line.startsWith("|"));
-  return lines.slice(start + 2, end).map((line) =>
+  return lines.slice(start, end === -1 ? undefined : end).map((line) =>
     line
       .split("|")
       .slice(1, -1)
       .map((cell) => cell.trim().replaceAll("*", "").replaceAll("`", "")),
   );
 }
-const milliseconds = (cell) => {
-  const value = /^([\d.]+) ms$/.exec(cell)?.[1];
-  assert(value, `Not a time in milliseconds: ${cell}`);
+/** A cell from a table with a header row: the row named `name`, the column named `column`. */
+function cell(rows, name, column) {
+  const [header, , ...body] = rows;
+  const index = header.indexOf(column);
+  assert(index > 0, `No "${column}" column.`);
+  const row = body.find(([label]) => label === name);
+  assert(row, `No "${name}" row.`);
+  return row[index];
+}
+const TIMES = { ms: /^([\d.]+) ms$/, ns: /^([\d.]+) ns$/ };
+const unit = (text, suffix) => {
+  const value = TIMES[suffix].exec(text)?.[1];
+  assert(value, `Not a time in ${suffix}: ${text}`);
   return Number(value);
-};
-const nanoseconds = (cell) => {
-  const value = /^([\d.]+) ns$/.exec(cell)?.[1];
-  assert(value, `Not a time in nanoseconds: ${cell}`);
-  return Number(value);
-};
-const portable = table("### Portable backend");
-const arm = (name) => {
-  const row = portable.find(([label]) => label === name);
-  assert(row, `The portable table has no "${name}" row.`);
-  return row;
-};
-const matcherRows = table("### Matcher refresh");
-const matcherHeader = (() => {
-  const section = expanded.split("### Matcher refresh\n")[1] ?? "";
-  const line = section.split("\n").find((entry) => entry.startsWith("| Case"));
-  assert(line, "The matcher table has no header.");
-  return line
-    .split("|")
-    .slice(1, -1)
-    .map((cell) => cell.trim().replaceAll("`", ""));
-})();
-const matcherCase = (name) => {
-  const row = matcherRows.find(([label]) => label === name);
-  assert(row, `The matcher table has no "${name}" row.`);
-  return (tool) => nanoseconds(row[matcherHeader.indexOf(tool)]);
 };
 
-/** Each task: Ferralk's arm and up to three alternatives, as times relative to Ferralk. */
-function task({ id, unit, own }, alternatives) {
+const KERNEL = "Linux kernel";
+const repositoryRow = current
+  .split("\n")
+  .find((line) => line.startsWith(`| [${KERNEL}]`))
+  ?.split("|")
+  .slice(1, -1)
+  .map((entry) => entry.trim().replaceAll("`", ""));
+assert(repositoryRow, "The repository table has no Linux kernel row.");
+const [, tag, files, everyPattern, everyMatches, namedPattern, namedMatches] = repositoryRow;
+const named = table("### Search named folders");
+const every = table("### Search every folder");
+const matcher = table("### Match one path");
+const ms = (rows, name) => unit(cell(rows, name, KERNEL), "ms");
+const ns = (name) => unit(cell(matcher, name, "Match"), "ns");
+
+const matcherBench = await readFile(repository("tools/bench/benches/matcher.rs"), "utf8");
+const commonCase = {
+  pattern: /let common_pattern = "([^"]+)";/.exec(matcherBench)?.[1],
+  path: /let common_matching = "([^"]+)";/.exec(matcherBench)?.[1],
+};
+assert(commonCase.pattern && commonCase.path, "The matcher benchmark's common case moved.");
+
+/** Each task: Ferralk's arm and three alternatives, as times relative to Ferralk. */
+function task({ id, unit: taskUnit, own }, alternatives) {
   return {
     id,
-    unit,
+    unit: taskUnit,
     ferralk: own,
     rows: alternatives.map(({ id: tool, label, value }) => ({
       id: tool,
@@ -143,49 +148,37 @@ function task({ id, unit, own }, alternatives) {
     })),
   };
 }
-const unscoped = (name) => milliseconds(arm(name)[1]);
-const scoped = (name) => milliseconds(arm(name)[2]);
-const common = matcherCase("common matching");
-const matcherBench = await readFile(repository("tools/bench/benches/matcher.rs"), "utf8");
-const commonCase = {
-  pattern: /let common_pattern = "([^"]+)";/.exec(matcherBench)?.[1],
-  path: /let common_matching = "([^"]+)";/.exec(matcherBench)?.[1],
-};
-assert(commonCase.pattern && commonCase.path, "The matcher benchmark's common case moved.");
 const speed = {
   measured: {
     date,
-    machine,
+    machine: `${runner[1]}-vCPU ${runner[2]} Linux runner`,
     ferralk: measuredVersion,
     revision,
-    files: count(fixture[1]),
-    sources: count(fixture[2]),
     threads: Number(threads),
+    repository: {
+      label: KERNEL,
+      tag,
+      files: count(files),
+      every: { pattern: everyPattern, matches: count(everyMatches) },
+      named: { pattern: namedPattern, matches: count(namedMatches) },
+    },
     matcher: commonCase,
   },
   tasks: [
-    task({ id: "roots", unit: "ms", own: scoped("ferralk, 4 threads") }, [
-      {
-        id: "ignore",
-        label: "ignore",
-        value: scoped("ignore parallel + hand-pruned subtree"),
-      },
-      { id: "zlob", label: "zlob", value: scoped("zlob, 4 threads") },
-      { id: "jwalk", label: "jwalk + globset", value: scoped("jwalk, 4 threads + globset") },
+    task({ id: "roots", unit: "ms", own: ms(named, "Ferralk") }, [
+      { id: "ignore", label: "ignore", value: ms(named, "ignore, pruning written by hand") },
+      { id: "tinyglobby", label: "tinyglobby", value: ms(named, "tinyglobby (Node.js)") },
+      { id: "zlob", label: "zlob", value: ms(named, "zlob 1.8.3") },
     ]),
-    task({ id: "tree", unit: "ms", own: unscoped("ferralk, 4 threads") }, [
-      { id: "jwalk", label: "jwalk + globset", value: unscoped("jwalk, 4 threads + globset") },
-      { id: "zlob", label: "zlob", value: unscoped("zlob, 4 threads") },
-      {
-        id: "ignore",
-        label: "ignore",
-        value: unscoped("ignore parallel + overrides"),
-      },
+    task({ id: "tree", unit: "ms", own: ms(every, "Ferralk") }, [
+      { id: "zlob", label: "zlob", value: ms(every, "zlob 1.8.3") },
+      { id: "ignore", label: "ignore", value: ms(every, "ignore, globs as overrides") },
+      { id: "tinyglobby", label: "tinyglobby", value: ms(every, "tinyglobby (Node.js)") },
     ]),
-    task({ id: "match", unit: "ns", own: common("ferralk") }, [
-      { id: "zlob", label: "zlob", value: common("zlob") },
-      { id: "globset", label: "globset", value: common("globset") },
-      { id: "fast-glob", label: "fast-glob", value: common("fast-glob") },
+    task({ id: "match", unit: "ns", own: ns("Ferralk") }, [
+      { id: "zlob", label: "zlob", value: ns("zlob 1.8.3") },
+      { id: "globset", label: "globset", value: ns("globset") },
+      { id: "picomatch", label: "picomatch", value: ns("picomatch (Node.js)") },
     ]),
   ],
 };

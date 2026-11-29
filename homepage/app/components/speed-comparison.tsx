@@ -17,16 +17,17 @@ const isTask = (value: string): value is TaskId =>
   value === "match" || value === "roots" || value === "tree";
 
 const threads = `${String(speed.measured.threads)} threads`;
+const project = speed.measured.repository.label;
 /** The task in words, and what each tool is, in the order of the toggles. */
 const TASKS: Record<TaskId, { label: string; phrase: string; own: string }> = {
   roots: {
     label: "Search named folders",
-    phrase: "finding the sources under src and packages",
+    phrase: `finding the C sources under fs and net in the ${project}`,
     own: `Rust, ${threads}`,
   },
   tree: {
     label: "Search every folder",
-    phrase: "finding every TypeScript file in the project",
+    phrase: `finding every C source in the ${project}`,
     own: `Rust, ${threads}`,
   },
   match: {
@@ -39,15 +40,15 @@ const ORDER: TaskId[] = ["roots", "tree", "match"];
 const SUBS: Record<TaskId, Record<string, string>> = {
   roots: {
     ignore: `Rust, ${threads}, pruning written by hand`,
+    tinyglobby: "Node.js",
     zlob: `Zig, ${threads}`,
-    jwalk: `Rust, ${threads}`,
   },
   tree: {
-    jwalk: `Rust, ${threads}`,
     zlob: `Zig, ${threads}`,
     ignore: `Rust, ${threads}, globs as overrides`,
+    tinyglobby: "Node.js",
   },
-  match: { zlob: "Zig", globset: "Rust", "fast-glob": "Rust" },
+  match: { zlob: "Zig", globset: "Rust", picomatch: "Node.js" },
 };
 
 function task(id: TaskId) {
@@ -159,7 +160,7 @@ export function SpeedComparison({ after, conditions }: SpeedComparisonProps) {
     <MonoBarChart
       label={`Time for ${TASKS[id].phrase}, relative to Ferralk`}
       title="Time for the same work"
-      description="Ferralk = 1×, the line through every row. A bar past it took longer."
+      description="Ferralk = 1×, the line through every row. A bar past it took longer, a shorter one was faster."
       toggles={
         <MonoSegmented
           label="Task"

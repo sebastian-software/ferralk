@@ -1,68 +1,123 @@
-name: zlob comparison
+name: Published comparison
 
-# Manual context, never a gate. The zlob benches need Zig to build the pinned
-# oracle, so they stay off the pull-request path. Medians land in the job
-# summary and as an artifact, the same shape the walker wall-time lane uses.
+# Manual context, never a gate. Measures the comparison the README and
+# ferralk.dev publish (docs/benchmark-evidence.md, "Current comparison"): the
+# walker on the real repositories in tools/bench/repos/repos.json against
+# zlob, ignore, jwalk, walkdir and the Node.js libraries, and the matcher
+# against zlob, globset, wax and fast-glob. It runs on the Blacksmith profiles
+# Ferromark's comparisons use, three independent jobs per profile, because a
+# single job cannot show its own spread. Raw output lands in one artifact per
+# job; the published cells are the median over the three jobs.
 
 on:
   workflow_dispatch:
     inputs:
       reason:
-        description: Why this manual zlob comparison is being run.
+        description: Why this comparison is being run.
         required: true
         type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: published-comparison-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 
 jobs:
-  benchmarks:
-    runs-on: ubuntu-latest
+  compare:
+    name: ${{ matrix.profile }} / ${{ matrix.trial }}
+    if: github.repository == 'sebastian-software/ferralk'
+    runs-on: ${{ matrix.profile == 'macos-arm64' && 'blacksmith-6vcpu-macos-26' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        profile: [linux-x86-64, macos-arm64]
+        trial: [1, 2, 3]
+    env:
+      NATIVE: ${{ matrix.profile == 'macos-arm64' && 'native-macos' || 'native-linux' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable branch
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
-          version: 0.16.0
-      # See walker-bench.yml: a restored criterion directory can silence the
-      # measurement while the step still exits zero.
-      - name: Measure against zlob 1.6.5
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 26.13.1
+          package-manager-cache: false
+      - name: Record the host
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf target/criterion
-          cargo bench --locked -p bench --features zlob-oracle,thread-sweep \
-            --bench walker_palamedes --bench walker_zlob --bench matcher_zlob -- \
-            --warm-up-time 1 --measurement-time 5 --sample-size 20 \
-            --output-format bencher | tee zlob-comparison.txt
-      - name: Check that the comparison actually measured something
+          mkdir -p results
+          {
+            date -u +%FT%TZ
+            git rev-parse HEAD
+            uname -a
+            lscpu || sysctl -n machdep.cpu.brand_string hw.model hw.ncpu hw.memsize
+            sw_vers || true
+            rustc -vV
+            node --version
+          } > results/environment.txt 2>&1
+          cat results/environment.txt
+      - name: Clone the repositories
         shell: bash
         run: |
-          if ! grep -q 'ns/iter' zlob-comparison.txt; then
-            echo "::error::the zlob comparison produced no measurements"
-            exit 1
-          fi
-      - name: Publish the medians
-        if: always()
+          set -euo pipefail
+          tools/bench/repos/fetch.sh "$RUNNER_TEMP/repos" | tee results/repositories.txt
+      # Everything is built before anything is timed, so compilation never
+      # shares the machine with a measurement.
+      - name: Build every bench first
+        shell: bash
         run: |
-          {
-            echo '### zlob 1.6.5 comparison'
-            echo
-            echo '| Benchmark | ns/iter | +/- |'
-            echo '| --- | ---: | ---: |'
-            sed -n 's/^test \(.*\) \.\.\. bench: *\([0-9,]*\) ns\/iter (+\/- \([0-9,]*\))$/| `\1` | \2 | \3 |/p' \
-              zlob-comparison.txt
-            echo
-            echo 'Shared runner, warm page cache. Context, not a gate.'
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          cargo bench --locked -p bench --features zlob-oracle --bench walker_repos --bench matcher --bench matcher_zlob --no-run
+          cargo bench --locked -p bench --features "$NATIVE",zlob-oracle --bench walker_repos --no-run
+          (cd tools/bench/node && npm ci --no-audit --no-fund)
+      - name: Repositories, portable backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          FERRALK_BENCH_REPOS="$RUNNER_TEMP/repos" cargo bench --locked -p bench --features zlob-oracle \
+            --bench walker_repos -- --output-format bencher --noplot | tee results/repos-portable.txt
+      - name: Repositories, native backend
+        shell: bash
+        run: |
+          set -euo pipefail
+          FERRALK_BENCH_REPOS="$RUNNER_TEMP/repos" cargo bench --locked -p bench --features "$NATIVE",zlob-oracle \
+            --bench walker_repos -- --output-format bencher --noplot | tee results/repos-native.txt
+      - name: Repositories, Node.js
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd tools/bench/node
+          node bench.mjs --repos "$RUNNER_TEMP/repos" | tee ../../../results/repos-node.txt
+      - name: Matcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo bench --locked -p bench --bench matcher -- --output-format bencher --noplot \
+            | tee results/matcher.txt
+          cargo bench --locked -p bench --features zlob-oracle --bench matcher_zlob -- \
+            --output-format bencher --noplot | tee results/matcher-zlob.txt
+          (cd tools/bench/node && npm run bench) | tee results/node-fixture.txt
+      - name: Check that the comparison measured something
+        shell: bash
+        run: |
+          for file in repos-portable repos-native matcher matcher-zlob; do
+            if ! grep -q 'ns/iter' "results/$file.txt"; then
+              echo "::error::results/$file.txt holds no measurements"
+              exit 1
+            fi
+          done
       - name: Upload the raw measurements
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: zlob-comparison
-          path: zlob-comparison.txt
+          name: comparison-${{ matrix.profile }}-${{ matrix.trial }}
+          path: results/
           if-no-files-found: warn

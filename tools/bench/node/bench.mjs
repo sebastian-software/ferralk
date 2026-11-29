@@ -5,7 +5,9 @@ import {
   glob as nodeGlob,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
+  stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,6 +30,14 @@ const MATCHER_ITERATIONS = 100_000;
 const ADVERSARIAL_MATCHER_ITERATIONS = 100;
 const EXPECTED_FILES = 53_600;
 const EXPECTED_SOURCES = 2_600;
+/** For the real repositories: the fastest variant of each library on the generated fixture. */
+const REPOSITORY_CANDIDATES = new Set([
+  "glob async",
+  "fast-glob async",
+  "tinyglobby async",
+  "fdir + picomatch async",
+]);
+
 const MATCHER_CASES = [
   {
     name: "common matching",
@@ -67,6 +77,15 @@ const MATCHER_CASES = [
 ];
 
 const validateOnly = process.argv.includes("--validate-only");
+const reposFlag = process.argv.indexOf("--repos");
+if (reposFlag !== -1) {
+  const directory = process.argv[reposFlag + 1];
+  if (!directory) {
+    throw new Error("--repos needs the directory tools/bench/repos/fetch.sh wrote");
+  }
+  await benchmarkRepositories(directory, validateOnly);
+  process.exit(0);
+}
 const root = await mkdtemp(join(tmpdir(), "ferralk-node-bench-"));
 
 try {
@@ -186,6 +205,83 @@ async function writePackage(packageRoot, fileCount) {
 
 async function writeFixtureFile(path) {
   await writeFile(path, "fixture");
+}
+
+/**
+ * The repositories in tools/bench/repos/repos.json, cloned by fetch.sh. There
+ * is no fixed expectation: a candidate is timed only when it agrees with the
+ * first one, and the counts are printed so they can be checked against the
+ * Rust bench's.
+ */
+async function benchmarkRepositories(directory, onlyValidate) {
+  const manifest = JSON.parse(
+    await readFile(new URL("../repos/repos.json", import.meta.url), "utf8"),
+  );
+  const results = [];
+  for (const repository of manifest.repositories) {
+    const repositoryRoot = join(directory, repository.name);
+    if (!(await stat(repositoryRoot)).isDirectory()) {
+      throw new Error(`${repositoryRoot} is not a directory`);
+    }
+    for (const name of ["unscoped", "scoped"]) {
+      const pattern = repository[name];
+      const candidates = walkerCandidates(repositoryRoot, pattern).filter(
+        (candidate) => REPOSITORY_CANDIDATES.has(candidate.name),
+      );
+      // A candidate that returns a different set is reported and left out of
+      // the timing for this query: a faster walk that finds something else is
+      // not a comparison. The expectation is the first candidate's count,
+      // which the README checks against the Rust bench's.
+      const expected = await candidates[0].run();
+      const agreeing = [];
+      for (const candidate of candidates) {
+        const found = await candidate.run();
+        if (found === expected) {
+          agreeing.push(candidate);
+        } else {
+          console.log(
+            `${repository.name} ${name}: ${candidate.name} found ${found} files, not ${expected}; not timed`,
+          );
+        }
+      }
+      console.log(
+        `${repository.name} ${name}: ${agreeing.length} of ${candidates.length} candidates found ${expected} files`,
+      );
+      if (onlyValidate) {
+        continue;
+      }
+      results.push(
+        ...(await sampleWalkers(agreeing, expected, `${repository.name} ${name}`)).map(
+          (result) => ({ ...result, query: `${repository.name}/${name}` }),
+        ),
+      );
+    }
+  }
+  if (!onlyValidate) {
+    printWalkerResults(results);
+  }
+}
+
+async function sampleWalkers(candidates, expected, label) {
+  for (let warmup = 0; warmup < WALKER_WARMUPS; warmup += 1) {
+    for (const candidate of rotate(candidates, warmup)) {
+      await candidate.run();
+    }
+  }
+  const samples = new Map(candidates.map(({ name }) => [name, []]));
+  for (let round = 0; round < WALKER_SAMPLES; round += 1) {
+    for (const candidate of rotate(candidates, round)) {
+      const started = performance.now();
+      const found = await candidate.run();
+      const elapsed = performance.now() - started;
+      assertEqual(found, expected, `${label}/${candidate.name}`);
+      samples.get(candidate.name).push(elapsed);
+    }
+  }
+  return candidates.map((candidate) => ({
+    candidate: candidate.name,
+    ...summarize(samples.get(candidate.name)),
+  }));
 }
 
 async function benchmarkWalkers(fixtureRoot, onlyValidate) {

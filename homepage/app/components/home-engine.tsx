@@ -74,24 +74,26 @@ export function Policy() {
 
 /** How the speed figures were measured, from the published evidence. */
 function Conditions() {
+  const { repository } = measured;
   return (
     <>
       <h3>How this was measured</h3>
       <p>
-        Recorded on {measuredOn} on an {measured.machine}, with Ferralk {measured.ferralk} at
-        revision {measured.revision}: the latest published run. The current release has not been
-        measured with this profile yet.
+        Recorded on {measuredOn} on a {measured.machine}, with Ferralk {measured.ferralk} at
+        revision {measured.revision}, the median of three independent jobs. Every parallel walker
+        used {spelled(measured.threads)} threads on a warm cache, and each had to find the same
+        files before it was timed.
       </p>
       <p>
-        A generated project of {measured.files.toLocaleString("en-US")} files,{" "}
-        {measured.sources.toLocaleString("en-US")} of them TypeScript sources under src and
-        packages. Every parallel walker used {spelled(measured.threads)} threads on a warm cache,
-        and each had to find the same number of files before it was timed.
+        The {repository.label} at {repository.tag}: {repository.files.toLocaleString("en-US")}{" "}
+        files. <code>{repository.named.pattern}</code> finds{" "}
+        {repository.named.matches.toLocaleString("en-US")} of them,{" "}
+        <code>{repository.every.pattern}</code> finds{" "}
+        {repository.every.matches.toLocaleString("en-US")}.
       </p>
       <p>
         The matcher figure checks <code>{measured.matcher.path}</code> against{" "}
-        <code>{measured.matcher.pattern}</code>, compiled in advance. With the macOS-native
-        directory reader, Ferralk and zlob come out level on the search through every folder.
+        <code>{measured.matcher.pattern}</code>, compiled in advance.
       </p>
     </>
   );
@@ -102,12 +104,12 @@ export function Speed() {
     <MonoSection
       id="speed"
       title="Less walking shows up in the time."
-      standfirst="Where the pattern names its folders, Ferralk finished well ahead of ignore, zlob and jwalk in the published run. Where every folder has to be read, it still came first, by a smaller margin."
+      standfirst="Where the pattern names its folders, Ferralk opens only those and finished well ahead of ignore, tinyglobby and zlob on the Linux kernel. Where every folder has to be read, zlob 1.8 is faster, and Ferralk is ahead of the rest."
     >
       <MonoPassage
         note={{
-          figure: measured.files.toLocaleString("en-US"),
-          children: "files in the generated project every walker searched",
+          figure: measured.repository.files.toLocaleString("en-US"),
+          children: `files in the ${measured.repository.label} ${measured.repository.tag}, which every walker searched`,
         }}
       >
         <p>
@@ -117,16 +119,16 @@ export function Speed() {
         </p>
       </MonoPassage>
       <p>
-        The chart compares the same searches over the same project: a few thousand sources beside a
-        large <code>node_modules</code>. Switch between a search that names its folders, a search
+        The chart compares the same searches over the same checkout of the{" "}
+        {measured.repository.label}. Switch between a search that names two of its folders, a search
         through every folder, and matching a single path.
       </p>
       <MonoWide>
         <SpeedComparison
           after={
             <p>
-              The published comparison also covers walkdir, globwalk, wax, Linux and the
-              macOS-native backend.{" "}
+              The published comparison also covers React, Home Assistant, jwalk, walkdir, fast-glob,
+              glob and the native directory readers.{" "}
               <Link to="/evidence/benchmarks/">Every arm, its command and its limits</Link>
             </p>
           }

@@ -1,0 +1,32 @@
+{
+  "note": "Real repositories for the walker comparison, each pinned to a release tag. tools/bench/repos/fetch.sh clones them; walker_repos.rs and tools/bench/node/bench.mjs --repos read this file.",
+  "repositories": [
+    {
+      "name": "linux",
+      "label": "Linux kernel",
+      "url": "https://github.com/torvalds/linux.git",
+      "tag": "v7.3",
+      "unscoped": "**/*.{c,h}",
+      "scoped": "{fs,net}/**/*.{c,h}",
+      "scopedRoots": ["fs", "net"]
+    },
+    {
+      "name": "react",
+      "label": "React",
+      "url": "https://github.com/facebook/react.git",
+      "tag": "v19.3.1",
+      "unscoped": "**/*.{js,ts,tsx}",
+      "scoped": "packages/{react-dom,react-reconciler}/**/*.js",
+      "scopedRoots": ["packages/react-dom", "packages/react-reconciler"]
+    },
+    {
+      "name": "home-assistant",
+      "label": "Home Assistant",
+      "url": "https://github.com/home-assistant/core.git",
+      "tag": "2026.11.3",
+      "unscoped": "**/*.py",
+      "scoped": "homeassistant/**/*.py",
+      "scopedRoots": ["homeassistant"]
+    }
+  ]
+}
