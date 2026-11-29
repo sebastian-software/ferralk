@@ -7,7 +7,7 @@ import {
   MonoWide,
 } from "ferramenta-family/monografie";
 
-import { renderedWith, samples, spelled } from "./home-data";
+import { type HighlightedLine, renderedWith, samples, spelled, walkCode } from "./home-data";
 import "./walk-specimens.css";
 
 /* The homepage's specimens: every path, result and error here is real output
@@ -16,7 +16,7 @@ import "./walk-specimens.css";
 const { matcher, walk, bytes } = samples;
 const capitalized = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
 
-/** Numbered lines of code or of a file; a long line wraps under a hanging indent. */
+/** Numbered lines of plain text; a long line wraps under a hanging indent. */
 function Lines({ text }: { text: string }) {
   const lines = text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
   return (
@@ -27,6 +27,28 @@ function Lines({ text }: { text: string }) {
         return (
           <li key={`${String(index)}:${line}`}>
             <code style={{ paddingLeft: `${String(indent + 4)}ch` }}>{line.trimStart()}</code>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Numbered lines of build-time syntax-highlighted code with a hanging indent. */
+function HighlightedLines({ lines }: { lines: HighlightedLine[] }) {
+  return (
+    <ol className="fk-lines fk-code">
+      {lines.map((line, lineIndex) => {
+        const text = line.tokens.map((token) => token.text).join("");
+        return (
+          <li key={`${String(lineIndex)}:${text}`}>
+            <code style={{ paddingLeft: `${String(line.indent + 4)}ch` }}>
+              {line.tokens.map((token, tokenIndex) => (
+                <span key={`${String(tokenIndex)}:${token.text}`} style={{ color: token.color }}>
+                  {token.text}
+                </span>
+              ))}
+            </code>
           </li>
         );
       })}
@@ -93,16 +115,6 @@ const QUERY_LABELS: Record<string, string> = {
   unignored: "Without ignore rules",
 };
 
-function querySource(pattern: string, gitIgnore: boolean) {
-  return [
-    'let result = Walker::new(".")',
-    `    .include("${pattern}")?`,
-    `    .respect_git_ignore(${String(gitIgnore)})`,
-    "    .options(WalkOptions::default().files_only(true).sort(true))",
-    "    .collect()?;",
-  ].join("\n");
-}
-
 type WalkQuery = (typeof walk.queries)[number];
 
 /** What one search found, and the errors it met on the way. */
@@ -158,6 +170,8 @@ export function WalkSpecimen() {
   const [id, setId] = useState("scoped");
   const current = walk.queries.find((entry) => entry.id === id) ?? walk.queries[0];
   if (!current) throw new Error("The walk sample has no queries.");
+  const highlighted = walkCode[current.id];
+  if (!highlighted) throw new Error(`Missing highlighted Rust lines for query "${current.id}".`);
   return (
     <MonoWide>
       <div className="fk-toggles">
@@ -173,7 +187,7 @@ export function WalkSpecimen() {
       </div>
       <MonoFacing className="fk-facing" aria-live="polite">
         <MonoSheet label="The search, in Rust" meta="Walker">
-          <Lines text={querySource(current.pattern, current.gitIgnore)} />
+          <HighlightedLines lines={highlighted} />
         </MonoSheet>
         <WalkResult query={current} />
       </MonoFacing>

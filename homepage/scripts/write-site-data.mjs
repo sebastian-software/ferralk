@@ -1,4 +1,6 @@
 /* eslint-disable security/detect-non-literal-fs-filename -- Source and output paths come from the repository-owned document manifest. */
+import { highlightCode } from "ardo/vite";
+import assert from "node:assert/strict";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { format } from "oxfmt";
@@ -78,10 +80,108 @@ if (corpus.zlob + corpus.git + corpus.fastGlob + corpus.handwritten !== corpus.c
   throw new Error("A corpus case has a source the homepage does not name.");
 await writeData("corpus.json", corpus);
 
+// Build-time Rust syntax highlighting for the homepage's walk specimen, using
+// the same Ferriki highlighter and light theme Ardo uses on documentation pages.
+const homeSamples = JSON.parse(await readFile(new URL("home-samples.json", data), "utf8"));
+const walkCode = Object.fromEntries(
+  await Promise.all(
+    homeSamples.walk.queries.map(async ({ id, pattern, gitIgnore }) => [
+      id,
+      await highlightRustLines(walkQuerySource(pattern, gitIgnore)),
+    ]),
+  ),
+);
+await writeData("walk-code.json", walkCode);
+
 async function writeData(name, value) {
   const result = await format(name, JSON.stringify(value));
   if (result.errors.length) throw new Error(`Cannot format ${name}`);
   await writeFile(new URL(name, data), result.code);
+}
+
+function walkQuerySource(pattern, gitIgnore) {
+  return [
+    'let result = Walker::new(".")',
+    `    .include("${pattern}")?`,
+    `    .respect_git_ignore(${String(gitIgnore)})`,
+    "    .options(WalkOptions::default().files_only(true).sort(true))",
+    "    .collect()?;",
+  ].join("\n");
+}
+
+async function highlightRustLines(source) {
+  const html = await highlightCode(source, "rust", { theme: "github-light-default" });
+  const start = html.indexOf("<code>");
+  const end = html.lastIndexOf("</code>");
+  assert(start !== -1 && end > start, "Ferriki did not render a <code> block.");
+  const renderedLines = html.slice(start + "<code>".length, end).split("\n");
+  const rawLines = source.split("\n");
+  assert.equal(renderedLines.length, rawLines.length, "Highlighted line count changed.");
+  return renderedLines.map((lineHtml, index) => parseHighlightedLine(lineHtml, rawLines[index]));
+}
+
+function parseHighlightedLine(lineHtml, rawLine) {
+  const prefix = '<span class="line">';
+  const suffix = "</span>";
+  assert(
+    lineHtml.startsWith(prefix) && lineHtml.endsWith(suffix),
+    `Unexpected highlighted line wrapper: ${lineHtml}`,
+  );
+  const inner = lineHtml.slice(prefix.length, -suffix.length);
+  const rawTokens = [
+    ...inner.matchAll(/<span style="color:(#[\da-f]{3,8})">([^<]*)<\/span>/gi),
+  ].map(([, color, text]) => ({
+    color: color.toUpperCase() === "#6E7781" ? "#59636E" : color,
+    text: decodeHtml(text),
+  }));
+  const indent = rawLine.length - rawLine.trimStart().length;
+  const tokens = stripLeadingSpaces(rawTokens, indent);
+  assert.equal(
+    `${" ".repeat(indent)}${tokens.map((token) => token.text).join("")}`,
+    rawLine,
+    "Highlighted tokens drifted from the Rust source line.",
+  );
+  return { indent, tokens };
+}
+
+function stripLeadingSpaces(tokens, count) {
+  let remaining = count;
+  const result = [];
+  for (const token of tokens) {
+    if (remaining === 0) {
+      result.push(token);
+    } else if (token.text.length <= remaining) {
+      remaining -= token.text.length;
+    } else {
+      result.push({ color: token.color, text: token.text.slice(remaining) });
+      remaining = 0;
+    }
+  }
+  return result;
+}
+
+function decodeHtml(value) {
+  return value
+    .replaceAll("&amp;", "&")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll(/&#(\d+);/g, (_, digits) => String.fromCodePoint(Number(digits)))
+    .replaceAll(/&#x([\da-f]+);/gi, (_, digits) =>
+      String.fromCodePoint(Number.parseInt(digits, 16)),
+    );
+}
+
+function openFence(line, delimiter) {
+  const info = line.slice(delimiter[0].length).trim();
+  const rust = info === "rust" || info.startsWith("rust,");
+  return {
+    fence: { character: delimiter[1][0], length: delimiter[1].length, rust },
+    // Strip rustdoc attributes such as `,no_run` so Ardo highlights the fence as Rust.
+    line: rust && info !== "rust" ? `${delimiter[0]}rust` : line,
+  };
 }
 
 function rewriteLinks(markdown, source) {
@@ -91,13 +191,12 @@ function rewriteLinks(markdown, source) {
     .map((line) => {
       const delimiter = /^\s*(`{3,}|~{3,})/.exec(line);
       if (delimiter) {
-        if (!fence)
-          fence = {
-            character: delimiter[1][0],
-            length: delimiter[1].length,
-            rust: line.slice(delimiter[0].length).trim() === "rust",
-          };
-        else if (delimiter[1][0] === fence.character && delimiter[1].length >= fence.length)
+        if (!fence) {
+          const opened = openFence(line, delimiter);
+          fence = opened.fence;
+          return opened.line;
+        }
+        if (delimiter[1][0] === fence.character && delimiter[1].length >= fence.length)
           fence = undefined;
         return line;
       }
