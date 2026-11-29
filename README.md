@@ -26,10 +26,10 @@ conversion.
 On the Linux kernel, React and Home Assistant, the
 [benchmarks](#benchmarks) below put it ahead of `ignore`, `jwalk`, `walkdir`
 and every Node.js library measured. Where the pattern names its folders, it
-is the fastest walker on the kernel and on React, almost 5x ahead of
+is the fastest walker on the kernel and on React, more than 6x ahead of
 hand-pruned `ignore` on the kernel; where every folder has to be read, the Zig
-library zlob 1.8 is faster. Matching a single path takes 7 ns, less than half
-the time of the next compiled matcher.
+library zlob 1.8 is faster. Matching a single path takes 6 ns, a third of the
+time of the next compiled matcher.
 
 It is published as two crates, so a consumer that only needs matching does not
 pay for traversal dependencies:
@@ -50,8 +50,8 @@ compatible with zlob and deliberately has no C ABI.
   that out from the pattern. With `ignore`, the same saving needs a
   hand-written `filter_entry`, and passing the globs as overrides alone still
   reads the whole tree. On the Linux kernel in the [benchmarks](#benchmarks)
-  below, `{fs,net}/**/*.{c,h}` takes 0.55 ms against 2.60 ms for hand-pruned
-  `ignore` — and Ferralk walking *serially* takes 1.44 ms, ahead of every
+  below, `{fs,net}/**/*.{c,h}` takes 0.43 ms against 2.73 ms for hand-pruned
+  `ignore` — and Ferralk walking *serially* takes 1.23 ms, ahead of every
   parallel walker measured, because not opening a directory beats opening it
   on four threads.
 - **Sized for the machine, not for the core count.** A warm walk is filesystem
@@ -232,7 +232,7 @@ switch that changes it.
 ## Benchmarks
 
 Three real projects, each at a pinned release, walked by the libraries people
-reach for. Measured on 2026-11-28 on a Blacksmith Linux runner (4 vCPU, warm
+reach for. Measured on 2026-11-29 on a Blacksmith Linux runner (4 vCPU, warm
 cache, 4 threads for every parallel walker), median of three independent jobs.
 Every library had to find the same files before it was timed. Lower is better.
 
@@ -242,41 +242,40 @@ Every library had to find the same files before it was timed. Lower is better.
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| **Ferralk** | **0.55 ms** | **0.15 ms** | 2.26 ms |
-| zlob 1.8 | 8.40 ms | 0.30 ms | **1.50 ms** |
-| `ignore`, pruning written by hand | 2.60 ms | 1.18 ms | 5.25 ms |
-| `jwalk` + `globset` | 31.95 ms | 2.90 ms | 11.99 ms |
-| `tinyglobby` (Node.js) | 1.58 ms | 0.42 ms | 9.12 ms |
-| `fast-glob` (Node.js) | 2.65 ms | 0.47 ms | 13.60 ms |
+| **Ferralk** | **0.43 ms** | **0.16 ms** | 1.76 ms |
+| zlob 1.8 | 8.36 ms | 0.26 ms | **1.38 ms** |
+| `ignore`, pruning written by hand | 2.73 ms | 1.18 ms | 5.06 ms |
+| `jwalk` + `globset` | 33.11 ms | 2.80 ms | 13.98 ms |
+| `tinyglobby` (Node.js) | 1.68 ms | 0.45 ms | 9.58 ms |
+| `fast-glob` (Node.js) | 2.88 ms | 0.51 ms | 15.15 ms |
 
 **Search every folder** — `**/*.{c,h}`, `**/*.{js,ts,tsx}` and `**/*.py`:
 
 | Library | Linux kernel | React | Home Assistant |
 | --- | ---: | ---: | ---: |
-| **Ferralk** | 11.78 ms | 1.23 ms | 4.55 ms |
-| zlob 1.8 | **6.83 ms** | **0.76 ms** | **2.86 ms** |
-| `ignore` | 20.31 ms | 4.01 ms | 7.68 ms |
-| `jwalk` + `globset` | 34.54 ms | 3.49 ms | 11.35 ms |
-| `fdir` + `picomatch` (Node.js) | 42.32 ms | 4.70 ms | 16.64 ms |
-| `fast-glob` (Node.js) | 84.99 ms | 7.41 ms | 31.99 ms |
+| **Ferralk** | 9.72 ms | 1.11 ms | 3.61 ms |
+| zlob 1.8 | **6.89 ms** | **0.89 ms** | **2.97 ms** |
+| `ignore` | 19.30 ms | 3.73 ms | 7.64 ms |
+| `jwalk` + `globset` | 35.25 ms | 3.65 ms | 12.85 ms |
+| `fdir` + `picomatch` (Node.js) | 46.52 ms | 4.61 ms | 17.93 ms |
+| `fast-glob` (Node.js) | 83.39 ms | 8.47 ms | 33.54 ms |
 
 **Match one path** — `src/deep/nested/main.rs` against `src/**/*.rs`, compiled
 once:
 
 | Library | Match | Non-match |
 | --- | ---: | ---: |
-| **Ferralk** | **7 ns** | **2 ns** |
-| zlob 1.8 | 21 ns | **2 ns** |
-| `wax` | 19 ns | 18 ns |
-| `globset` | 33 ns | 33 ns |
-| `picomatch` (Node.js) | 48 ns | 55 ns |
+| **Ferralk** | **6 ns** | **2 ns** |
+| zlob 1.8 | 18 ns | **2 ns** |
+| `wax` | 22 ns | 22 ns |
+| `globset` | 37 ns | 38 ns |
+| `picomatch` (Node.js) | 48 ns | 50 ns |
 
 The margin on named folders depends on how much they leave out: Home
 Assistant's `homeassistant/` holds more than half the project, so there is
-little to skip. These rows are the portable backend, the default build when
-they were measured. On Linux the default build now uses the `native-linux`
-backend, which takes 9.50, 1.13 and 3.55 ms for the every-folder searches and
-closes part of the gap to zlob. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-28)
+little to skip. The Ferralk rows are the default build, which on Linux reads
+directories through the `native-linux` backend; with `default-features = false`
+the every-folder searches take 11.43, 1.20 and 4.31 ms. [Benchmark evidence](docs/benchmark-evidence.md#current-comparison-2026-11-29)
 has every arm, the exact versions, the macOS numbers and how to rerun it; the
 [Palamedes adoption](docs/palamedes-adoption.md) report measures the same
 question inside a real consumer.

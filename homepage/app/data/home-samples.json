@@ -101,10 +101,10 @@
   },
   "speed": {
     "measured": {
-      "date": "2026-11-28",
+      "date": "2026-11-29",
       "machine": "4-vCPU Intel Xeon Linux runner",
       "ferralk": "1.2.1",
-      "revision": "801cb9a",
+      "revision": "bb0a631",
       "threads": 4,
       "repository": {
         "label": "Linux kernel",
@@ -119,31 +119,31 @@
       {
         "id": "roots",
         "unit": "ms",
-        "ferralk": 0.55,
+        "ferralk": 0.43,
         "rows": [
-          { "id": "ignore", "label": "ignore", "value": 2.6, "ratio": 4.73 },
-          { "id": "tinyglobby", "label": "tinyglobby", "value": 1.58, "ratio": 2.87 },
-          { "id": "zlob", "label": "zlob", "value": 8.4, "ratio": 15.27 }
+          { "id": "ignore", "label": "ignore", "value": 2.73, "ratio": 6.35 },
+          { "id": "tinyglobby", "label": "tinyglobby", "value": 1.68, "ratio": 3.91 },
+          { "id": "zlob", "label": "zlob", "value": 8.36, "ratio": 19.44 }
         ]
       },
       {
         "id": "tree",
         "unit": "ms",
-        "ferralk": 11.78,
+        "ferralk": 9.72,
         "rows": [
-          { "id": "zlob", "label": "zlob", "value": 6.83, "ratio": 0.58 },
-          { "id": "ignore", "label": "ignore", "value": 20.31, "ratio": 1.72 },
-          { "id": "tinyglobby", "label": "tinyglobby", "value": 47.84, "ratio": 4.06 }
+          { "id": "zlob", "label": "zlob", "value": 6.89, "ratio": 0.71 },
+          { "id": "ignore", "label": "ignore", "value": 19.3, "ratio": 1.99 },
+          { "id": "tinyglobby", "label": "tinyglobby", "value": 52.32, "ratio": 5.38 }
         ]
       },
       {
         "id": "match",
         "unit": "ns",
-        "ferralk": 7,
+        "ferralk": 6,
         "rows": [
-          { "id": "zlob", "label": "zlob", "value": 21, "ratio": 3 },
-          { "id": "globset", "label": "globset", "value": 33, "ratio": 4.71 },
-          { "id": "picomatch", "label": "picomatch", "value": 47.9, "ratio": 6.84 }
+          { "id": "zlob", "label": "zlob", "value": 18, "ratio": 3 },
+          { "id": "globset", "label": "globset", "value": 37, "ratio": 6.17 },
+          { "id": "picomatch", "label": "picomatch", "value": 47.8, "ratio": 7.97 }
         ]
       }
     ]
