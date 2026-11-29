@@ -422,6 +422,46 @@ fn matcher(c: &mut Criterion) {
             ))
         })
     });
+    // The rust-lang `glob` crate's compiled `Pattern`, with `*` kept inside a
+    // path component the way the other compiled matchers here keep it.
+    let glob_options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    let glob_pattern =
+        glob::Pattern::new(common_pattern).expect("common benchmark glob pattern is valid");
+    assert!(glob_pattern.matches_with(common_matching, glob_options));
+    assert!(!glob_pattern.matches_with(common_non_matching, glob_options));
+    c.bench_function("common/glob_compiled/matching", |benchmark| {
+        benchmark
+            .iter(|| black_box(glob_pattern.matches_with(black_box(common_matching), glob_options)))
+    });
+    c.bench_function("common/glob_compiled/non_matching", |benchmark| {
+        benchmark.iter(|| {
+            black_box(glob_pattern.matches_with(black_box(common_non_matching), glob_options))
+        })
+    });
+    // `glob-match` has no compiled form: like `fast-glob`, it reads the
+    // pattern on every call.
+    assert!(glob_match::glob_match(common_pattern, common_matching));
+    assert!(!glob_match::glob_match(common_pattern, common_non_matching));
+    c.bench_function("common/glob_match_interpreted/matching", |benchmark| {
+        benchmark.iter(|| {
+            black_box(glob_match::glob_match(
+                black_box(common_pattern),
+                black_box(common_matching),
+            ))
+        })
+    });
+    c.bench_function("common/glob_match_interpreted/non_matching", |benchmark| {
+        benchmark.iter(|| {
+            black_box(glob_match::glob_match(
+                black_box(common_pattern),
+                black_box(common_non_matching),
+            ))
+        })
+    });
 
     comparators(c);
     long_paths(c);

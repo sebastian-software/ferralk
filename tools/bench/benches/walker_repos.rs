@@ -121,6 +121,7 @@ fn repositories(c: &mut Criterion) {
             agree("walkdir + globset", walkdir_globset(&root, &set));
             agree("jwalk + globset", jwalk_globset(&root, &set));
             agree("ignore overrides", ignore_parallel(&root, pattern, &[]));
+            agree("glob", glob_serial(&root, pattern));
             if !query.roots.is_empty() {
                 agree(
                     "hand-pruned ignore",
@@ -146,6 +147,9 @@ fn repositories(c: &mut Criterion) {
             });
             group.bench_function(id("jwalk_parallel_globset"), |benchmark| {
                 benchmark.iter(|| black_box(jwalk_globset(&root, &globset(pattern))))
+            });
+            group.bench_function(id("glob_serial"), |benchmark| {
+                benchmark.iter(|| black_box(glob_serial(&root, pattern)))
             });
             group.bench_function(id("ignore_parallel_overrides"), |benchmark| {
                 benchmark.iter(|| black_box(ignore_parallel(&root, pattern, &[])))
@@ -250,6 +254,51 @@ fn ignore_parallel(root: &Path, pattern: &str, roots: &[String]) -> usize {
         })
     });
     matched.load(Ordering::Relaxed)
+}
+
+/// The rust-lang `glob` crate, as a caller uses it. It has no braces, so the
+/// pattern is expanded into one walk per alternative first; the alternatives
+/// here never overlap, so the counts add up. It also returns directories
+/// whose names match, so each result is checked with `is_file`.
+fn glob_serial(root: &Path, pattern: &str) -> usize {
+    let options = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    let prefix = glob::Pattern::escape(root.to_str().expect("benchmark root is UTF-8"));
+    expand_braces(pattern)
+        .iter()
+        .map(|alternative| {
+            glob::glob_with(&format!("{prefix}/{alternative}"), options)
+                .expect("benchmark glob is valid")
+                .map(|path| path.expect("benchmark walk succeeds"))
+                .filter(|path| path.is_file())
+                .count()
+        })
+        .sum()
+}
+
+/// Expands every `{a,b}` group, outermost first. The manifest's patterns
+/// never nest braces.
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let Some(open) = pattern.find('{') else {
+        return vec![pattern.to_owned()];
+    };
+    let close = open
+        + pattern[open..]
+            .find('}')
+            .expect("benchmark braces are closed");
+    pattern[open + 1..close]
+        .split(',')
+        .flat_map(|alternative| {
+            expand_braces(&format!(
+                "{}{alternative}{}",
+                &pattern[..open],
+                &pattern[close + 1..]
+            ))
+        })
+        .collect()
 }
 
 #[cfg(feature = "zlob-oracle")]
