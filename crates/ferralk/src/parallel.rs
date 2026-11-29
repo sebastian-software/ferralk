@@ -184,6 +184,12 @@ fn run<B: DirectoryBackend + Sync>(
         run_worker_catching_panics(pool, &mut caller);
         caller.take_entries(&shared)
     });
+    // Release `caller`'s traversal scratch (listing, pending_dirs, work deque)
+    // and any unused helper slots before merging shards, matching the helpers
+    // whose scratch already dropped when their threads exited.
+    drop(stealers);
+    drop(idle);
+    drop(caller);
     // The scope joined every helper, so the shards are complete. Panics are
     // captured inside each worker and cannot bypass the shared cancellation
     // state, so no join here can observe one.
@@ -316,6 +322,15 @@ const HELPER_LISTING_FLOOR: usize = 1024;
 /// where it matters: at the directory that would otherwise queue a hundred
 /// thousand tasks.
 const LISTING_BATCH_SIZE: usize = 1024;
+
+/// Maximum subdirectories buffered locally before flushing into the worker's
+/// deque in one batched schedule.
+///
+/// Ordinary directories have far fewer subdirectories than this and flush once
+/// at the end of the listing. Bounding the staging vector keeps a pathological
+/// wide directory of thousands of subdirectories from doubling the peak queue
+/// memory alongside the work-stealing deque.
+const PENDING_DIRS_BATCH_LIMIT: usize = 64;
 
 /// Kept entries a streaming worker buffers before it hands them to the
 /// consumer in one channel message.
@@ -1178,7 +1193,8 @@ fn walk_directory(
     };
     worker.path.clear();
     worker.path.push(&path);
-    let dir_has_hidden = directory_has_hidden_component(&shared.walker, root, &path);
+    let dir_has_hidden =
+        directory_has_hidden_component(&shared.walker, root, &path, &worker.listing);
     let end_index = (start_index + LISTING_BATCH_SIZE).min(worker.listing.len());
     for index in start_index..end_index {
         // Once per directory above, and then every [`CANCELLATION_STRIDE`]
@@ -1238,6 +1254,9 @@ fn walk_directory(
         if !should_continue {
             worker.pending_dirs.clear();
             return None;
+        }
+        if worker.pending_dirs.len() >= PENDING_DIRS_BATCH_LIMIT {
+            shared.schedule_batch(&worker.queue, &mut worker.pending_dirs);
         }
     }
     if end_index < worker.listing.len() {

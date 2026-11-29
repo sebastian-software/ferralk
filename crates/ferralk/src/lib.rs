@@ -3436,12 +3436,21 @@ impl Walker {
 }
 
 /// Whether `directory`'s root-relative path under `root` contains a hidden
-/// component (leading `.`). Computed once per directory.
+/// component (leading `.`), computed once per directory only when a filter in
+/// this walk actually depends on ancestor visibility.
 pub(crate) fn directory_has_hidden_component(
     walker: &Walker,
     root: usize,
     directory: &Path,
+    listing: &Listing,
 ) -> bool {
+    let needed = walker.options.skip_hidden
+        || (!walker.match_hidden
+            && walker.wildcard_mode == WildcardMode::ComponentScoped
+            && listing.has_exact_recursive_prefilter());
+    if !needed {
+        return false;
+    }
     let bytes = directory.as_os_str().as_encoded_bytes();
     let start = walker.roots[root].relative_start;
     let relative = &bytes[start.min(bytes.len())..];
@@ -5008,15 +5017,22 @@ impl Listing {
             && entry.name().as_encoded_bytes().first() != Some(&b'.')
     }
 
-    /// Whether the reader's prefilter already proved that this plain file
-    /// satisfies every include pattern of the root (exact `**/*.<ext>` shape),
-    /// leaving only ancestor visibility to check.
-    pub(crate) fn exact_admitted_by_reader(&self, entry: ListedEntry<'_>) -> bool {
-        self.admitted_by_reader(entry)
+    /// Whether the listing currently has an exact `**/*.<ext>` prefilter that
+    /// may consult ancestor visibility when `!walker.match_hidden`.
+    #[inline]
+    pub(crate) fn has_exact_recursive_prefilter(&self) -> bool {
+        self.admitted
             && self
                 .prefilter
                 .as_ref()
                 .is_some_and(|prefilter| prefilter.exact_recursive)
+    }
+
+    /// Whether the reader's prefilter already proved that this plain file
+    /// satisfies every include pattern of the root (exact `**/*.<ext>` shape),
+    /// leaving only ancestor visibility to check.
+    pub(crate) fn exact_admitted_by_reader(&self, entry: ListedEntry<'_>) -> bool {
+        self.has_exact_recursive_prefilter() && self.admitted_by_reader(entry)
     }
 
     /// Number of entries currently stored in this listing.
@@ -5733,7 +5749,12 @@ impl WalkStream {
             return self.error(WalkOperation::ReadDir, path, source, depth == 0);
         }
         frame.task.open = DirectoryOpen::default();
-        let dir_has_hidden = directory_has_hidden_component(&self.walker, frame.task.root, path);
+        let dir_has_hidden = directory_has_hidden_component(
+            &self.walker,
+            frame.task.root,
+            path,
+            &frame.scratch.listing,
+        );
         while frame.next_entry < frame.scratch.listing.len() {
             if frame.next_entry.is_multiple_of(CANCELLATION_STRIDE) && self.check_cancellation() {
                 self.stopped = true;
@@ -6345,7 +6366,12 @@ impl<'walker> WalkState<'walker> {
             return result;
         }
         frame.task.open = DirectoryOpen::default();
-        let dir_has_hidden = directory_has_hidden_component(self.walker, frame.task.root, path);
+        let dir_has_hidden = directory_has_hidden_component(
+            self.walker,
+            frame.task.root,
+            path,
+            &frame.scratch.listing,
+        );
         while frame.next_entry < frame.scratch.listing.len() {
             // A `Verdict::Stop` is this walk's own decision, already on a local
             // field, and is honoured on the very next entry. The caller's token
