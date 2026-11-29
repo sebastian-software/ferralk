@@ -149,6 +149,45 @@ impl core::marker::Unpin for ferralk::ParallelWalkStream
 impl core::marker::UnsafeUnpin for ferralk::ParallelWalkStream
 impl !core::panic::unwind_safe::RefUnwindSafe for ferralk::ParallelWalkStream
 impl !core::panic::unwind_safe::UnwindSafe for ferralk::ParallelWalkStream
+pub struct ferralk::WalkBatch
+impl ferralk::WalkBatch
+pub fn ferralk::WalkBatch::entries(&self) -> ferralk::WalkBatchIter<'_>
+pub fn ferralk::WalkBatch::errors(&self) -> &[ferralk::WalkError]
+pub const fn ferralk::WalkBatch::is_empty(&self) -> bool
+pub const fn ferralk::WalkBatch::len(&self) -> usize
+pub const fn ferralk::WalkBatch::was_cancelled(&self) -> bool
+impl core::fmt::Debug for ferralk::WalkBatch
+pub fn ferralk::WalkBatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::iter::traits::collect::IntoIterator for &'a ferralk::WalkBatch
+pub type &'a ferralk::WalkBatch::IntoIter = ferralk::WalkBatchIter<'a>
+pub type &'a ferralk::WalkBatch::Item = ferralk::WalkEntryRef<'a>
+pub fn &'a ferralk::WalkBatch::into_iter(self) -> Self::IntoIter
+impl core::marker::Freeze for ferralk::WalkBatch
+impl core::marker::Send for ferralk::WalkBatch
+impl core::marker::Sync for ferralk::WalkBatch
+impl core::marker::Unpin for ferralk::WalkBatch
+impl core::marker::UnsafeUnpin for ferralk::WalkBatch
+impl !core::panic::unwind_safe::RefUnwindSafe for ferralk::WalkBatch
+impl !core::panic::unwind_safe::UnwindSafe for ferralk::WalkBatch
+pub struct ferralk::WalkBatchIter<'a>
+impl core::fmt::Debug for ferralk::WalkBatchIter<'_>
+pub fn ferralk::WalkBatchIter<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::iter::traits::exact_size::ExactSizeIterator for ferralk::WalkBatchIter<'_>
+pub fn ferralk::WalkBatchIter<'_>::len(&self) -> usize
+impl core::iter::traits::marker::FusedIterator for ferralk::WalkBatchIter<'_>
+impl<'a> core::clone::Clone for ferralk::WalkBatchIter<'a>
+pub fn ferralk::WalkBatchIter<'a>::clone(&self) -> ferralk::WalkBatchIter<'a>
+impl<'a> core::iter::traits::iterator::Iterator for ferralk::WalkBatchIter<'a>
+pub type ferralk::WalkBatchIter<'a>::Item = ferralk::WalkEntryRef<'a>
+pub fn ferralk::WalkBatchIter<'a>::next(&mut self) -> core::option::Option<Self::Item>
+pub fn ferralk::WalkBatchIter<'a>::size_hint(&self) -> (usize, core::option::Option<usize>)
+impl<'a> core::marker::Freeze for ferralk::WalkBatchIter<'a>
+impl<'a> core::marker::Send for ferralk::WalkBatchIter<'a>
+impl<'a> core::marker::Sync for ferralk::WalkBatchIter<'a>
+impl<'a> core::marker::Unpin for ferralk::WalkBatchIter<'a>
+impl<'a> core::marker::UnsafeUnpin for ferralk::WalkBatchIter<'a>
+impl<'a> !core::panic::unwind_safe::RefUnwindSafe for ferralk::WalkBatchIter<'a>
+impl<'a> !core::panic::unwind_safe::UnwindSafe for ferralk::WalkBatchIter<'a>
 pub struct ferralk::WalkEntry
 impl ferralk::WalkEntry
 pub fn ferralk::WalkEntry::basename(&self) -> core::option::Option<&std::ffi::os_str::OsStr>
@@ -173,6 +212,31 @@ impl core::marker::Unpin for ferralk::WalkEntry
 impl core::marker::UnsafeUnpin for ferralk::WalkEntry
 impl core::panic::unwind_safe::RefUnwindSafe for ferralk::WalkEntry
 impl core::panic::unwind_safe::UnwindSafe for ferralk::WalkEntry
+pub struct ferralk::WalkEntryRef<'a>
+impl<'a> ferralk::WalkEntryRef<'a>
+pub fn ferralk::WalkEntryRef<'a>::basename(&self) -> core::option::Option<&'a std::ffi::os_str::OsStr>
+pub const fn ferralk::WalkEntryRef<'a>::depth(&self) -> usize
+pub const fn ferralk::WalkEntryRef<'a>::is_dir(&self) -> bool
+pub const fn ferralk::WalkEntryRef<'a>::is_symlink(&self) -> bool
+pub const fn ferralk::WalkEntryRef<'a>::kind(&self) -> ferralk::WalkEntryKind
+pub fn ferralk::WalkEntryRef<'a>::metadata(&self) -> core::option::Option<&'a std::fs::Metadata>
+pub fn ferralk::WalkEntryRef<'a>::path(&self) -> &'a std::path::Path
+pub fn ferralk::WalkEntryRef<'a>::path_bytes(&self) -> &'a [u8]
+pub fn ferralk::WalkEntryRef<'a>::relative_path(&self) -> &'a std::path::Path
+pub fn ferralk::WalkEntryRef<'a>::root(&self) -> &'a std::path::Path
+pub fn ferralk::WalkEntryRef<'a>::to_owned(&self) -> ferralk::WalkEntry
+impl core::fmt::Debug for ferralk::WalkEntryRef<'_>
+pub fn ferralk::WalkEntryRef<'_>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::clone::Clone for ferralk::WalkEntryRef<'a>
+pub fn ferralk::WalkEntryRef<'a>::clone(&self) -> ferralk::WalkEntryRef<'a>
+impl<'a> core::marker::Copy for ferralk::WalkEntryRef<'a>
+impl<'a> core::marker::Freeze for ferralk::WalkEntryRef<'a>
+impl<'a> core::marker::Send for ferralk::WalkEntryRef<'a>
+impl<'a> core::marker::Sync for ferralk::WalkEntryRef<'a>
+impl<'a> core::marker::Unpin for ferralk::WalkEntryRef<'a>
+impl<'a> core::marker::UnsafeUnpin for ferralk::WalkEntryRef<'a>
+impl<'a> core::panic::unwind_safe::RefUnwindSafe for ferralk::WalkEntryRef<'a>
+impl<'a> core::panic::unwind_safe::UnwindSafe for ferralk::WalkEntryRef<'a>
 pub struct ferralk::WalkError
 impl ferralk::WalkError
 pub fn ferralk::WalkError::io_kind(&self) -> core::io::error::ErrorKind
@@ -221,6 +285,25 @@ impl core::marker::Unpin for ferralk::WalkOptions
 impl core::marker::UnsafeUnpin for ferralk::WalkOptions
 impl core::panic::unwind_safe::RefUnwindSafe for ferralk::WalkOptions
 impl core::panic::unwind_safe::UnwindSafe for ferralk::WalkOptions
+pub struct ferralk::WalkPool
+impl ferralk::WalkPool
+pub fn ferralk::WalkPool::collect(&self, ferralk::Walker) -> core::result::Result<ferralk::WalkResult, ferralk::WalkError>
+pub fn ferralk::WalkPool::collect_batch(&self, ferralk::Walker) -> core::result::Result<ferralk::WalkBatch, ferralk::WalkError>
+pub fn ferralk::WalkPool::new(usize) -> Self
+pub const fn ferralk::WalkPool::threads(&self) -> usize
+impl core::default::Default for ferralk::WalkPool
+pub fn ferralk::WalkPool::default() -> Self
+impl core::fmt::Debug for ferralk::WalkPool
+pub fn ferralk::WalkPool::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::ops::drop::Drop for ferralk::WalkPool
+pub fn ferralk::WalkPool::drop(&mut self)
+impl !core::marker::Freeze for ferralk::WalkPool
+impl core::marker::Send for ferralk::WalkPool
+impl core::marker::Sync for ferralk::WalkPool
+impl core::marker::Unpin for ferralk::WalkPool
+impl core::marker::UnsafeUnpin for ferralk::WalkPool
+impl !core::panic::unwind_safe::RefUnwindSafe for ferralk::WalkPool
+impl !core::panic::unwind_safe::UnwindSafe for ferralk::WalkPool
 pub struct ferralk::WalkResult
 impl ferralk::WalkResult
 pub fn ferralk::WalkResult::entries(&self) -> &[ferralk::WalkEntry]
@@ -304,6 +387,7 @@ pub fn ferralk::Walker::case_insensitive(self, bool) -> core::result::Result<Sel
 pub const fn ferralk::Walker::clear_git_ignore_case(self) -> Self
 pub const fn ferralk::Walker::clear_git_precompose_unicode(self) -> Self
 pub fn ferralk::Walker::collect(self) -> core::result::Result<ferralk::WalkResult, ferralk::WalkError>
+pub fn ferralk::Walker::collect_batch(self) -> core::result::Result<ferralk::WalkBatch, ferralk::WalkError>
 pub const fn ferralk::Walker::error_policy(self, ferralk::ErrorPolicy) -> Self
 pub fn ferralk::Walker::exclude(self, impl core::convert::AsRef<[u8]>) -> core::result::Result<Self, ferralk_glob::PatternError>
 pub const fn ferralk::Walker::git_ignore_case(self, bool) -> Self

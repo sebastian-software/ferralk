@@ -622,12 +622,16 @@ pub use ignore_rules::{
     MemoryTestRuleSet, build_ignore_rule_set_for_memory_test,
     build_ignore_rule_set_for_memory_test_with_options,
 };
+mod batch;
 mod parallel;
 mod parallel_stream;
+mod pool;
 mod scheduler;
 mod sort_order;
 
+pub use batch::{WalkBatch, WalkBatchIter, WalkEntryRef};
 pub use parallel_stream::ParallelWalkStream;
+pub use pool::WalkPool;
 
 use classify::{
     DirectoryTask, EmittedEntry, EntryAction, RootTask, TraversalContext, classify_entry,
@@ -1218,12 +1222,12 @@ pub(crate) struct EntryCollector {
 
 #[cfg(unix)]
 #[derive(Clone, Copy)]
-struct PendingEntry {
-    chunk_index: u32,
-    start: u32,
-    len: u16,
-    depth: u16,
-    flags: u8,
+pub(crate) struct PendingEntry {
+    pub(crate) chunk_index: u32,
+    pub(crate) start: u32,
+    pub(crate) len: u16,
+    pub(crate) depth: u16,
+    pub(crate) flags: u8,
 }
 
 #[cfg(unix)]
@@ -1234,11 +1238,11 @@ const ENTRY_RECORD_SEGMENT_BYTES: usize = 120 * 1024;
 const ENTRY_RECORDS_PER_SEGMENT: usize =
     ENTRY_RECORD_SEGMENT_BYTES / std::mem::size_of::<PendingEntry>();
 #[cfg(unix)]
-const OVERFLOW_CHUNK_INDEX: u32 = u32::MAX;
+pub(crate) const OVERFLOW_CHUNK_INDEX: u32 = u32::MAX;
 #[cfg(unix)]
-const PENDING_FLAG_DIR: u8 = 1 << 0;
+pub(crate) const PENDING_FLAG_DIR: u8 = 1 << 0;
 #[cfg(unix)]
-const PENDING_FLAG_SYMLINK: u8 = 1 << 1;
+pub(crate) const PENDING_FLAG_SYMLINK: u8 = 1 << 1;
 
 #[cfg(unix)]
 impl EntryCollector {
@@ -1429,6 +1433,22 @@ impl EntryCollector {
         }
         entries
     }
+
+    pub(crate) fn take_batch_shard(&mut self) -> batch::BatchShard {
+        batch::BatchShard {
+            chunks: std::mem::take(&mut self.chunks),
+            segments: std::mem::take(&mut self.segments),
+            overflow: std::mem::take(&mut self.overflow),
+            len: std::mem::take(&mut self.len),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.chunks.clear();
+        self.segments.clear();
+        self.overflow.clear();
+        self.len = 0;
+    }
 }
 
 #[cfg(not(unix))]
@@ -1451,6 +1471,16 @@ impl EntryCollector {
 
     pub(crate) fn materialize(&mut self, _walker: &Walker) -> Vec<WalkEntry> {
         std::mem::take(&mut self.entries)
+    }
+
+    pub(crate) fn take_batch_shard(&mut self) -> batch::BatchShard {
+        batch::BatchShard {
+            entries: std::mem::take(&mut self.entries),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -3384,6 +3414,43 @@ impl Walker {
         self.collect_with(&SystemBackend)
     }
 
+    /// Runs the walk to completion and returns a [`WalkBatch`] whose entries
+    /// borrow directly from batch-owned path chunks.
+    ///
+    /// Compared with [`Walker::collect`], `collect_batch` skips per-entry `Arc`
+    /// reference counting, `WalkEntry` materialization, and post-walk shard
+    /// merging. Reach for it when you iterate, count, or filter matches within
+    /// the lifetime of the batch (or call [`WalkEntryRef::to_owned`] only on
+    /// entries you keep).
+    ///
+    /// Cancellation, [`ErrorPolicy`], sorting, and panic propagation behave
+    /// identically to [`Walker::collect`].
+    ///
+    /// ```
+    /// use ferralk::{WalkOptions, Walker};
+    ///
+    /// # let root = std::env::temp_dir().join(format!("ferralk-doc-collect-batch-{}", std::process::id()));
+    /// # let _ = std::fs::remove_dir_all(&root);
+    /// # std::fs::create_dir_all(root.join("src"))?;
+    /// # std::fs::write(root.join("src/lib.rs"), "")?;
+    /// let batch = Walker::new(&root)
+    ///     .include("**/*.rs")?
+    ///     .options(WalkOptions::default().files_only(true))
+    ///     .collect_batch()?;
+    /// assert_eq!(batch.len(), 1);
+    /// let entry = batch.entries().next().expect("one matching file");
+    /// assert_eq!(entry.relative_path(), std::path::Path::new("src/lib.rs"));
+    /// # std::fs::remove_dir_all(&root)?;
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The same failures [`Walker::collect`] reports.
+    pub fn collect_batch(self) -> Result<WalkBatch, WalkError> {
+        self.collect_batch_with(&SystemBackend)
+    }
+
     /// Runs the walk and asks `visitor` about every entry, on the worker that
     /// produced it.
     ///
@@ -3433,11 +3500,47 @@ impl Walker {
 
     /// The collect implementation both frontends share, with the filesystem
     /// behind a backend so tests can drive either of them with a mock.
-    fn collect_with<B: DirectoryBackend + Sync>(
+    pub(crate) fn collect_with<B: DirectoryBackend + Sync>(
         self,
         backend: &B,
     ) -> Result<WalkResult, WalkError> {
         self.walk_inner(backend, None)
+    }
+
+    pub(crate) fn collect_batch_with<B: DirectoryBackend + Sync>(
+        mut self,
+        backend: &B,
+    ) -> Result<WalkBatch, WalkError> {
+        self.prepare_walk();
+        if self.is_cancelled() {
+            return Ok(WalkBatch::empty(true));
+        }
+        self.reset_filesystems();
+        backend.begin_walk();
+        if self.threads > 1 {
+            return parallel::collect_batch(self, backend);
+        }
+        let mut state = WalkState::new_collect(&self);
+        for index in 0..self.roots.len() {
+            if state.check_cancellation() {
+                break;
+            }
+            let Some(task) = self.build_root_task(backend, index) else {
+                state.cancelled = true;
+                break;
+            };
+            state.walk_root(backend, task)?;
+            if state.cancelled {
+                break;
+            }
+        }
+        let shard = state.collector.take_batch_shard();
+        Ok(WalkBatch::from_shards(
+            &self,
+            vec![shard],
+            state.errors,
+            state.cancelled,
+        ))
     }
 
     /// The one traversal `collect` and `visit` share, so a visitor cannot

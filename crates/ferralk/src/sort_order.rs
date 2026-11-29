@@ -33,7 +33,7 @@
 
 use std::{cmp::Ordering, sync::Arc};
 
-use crate::{WalkEntry, Walker};
+use crate::{WalkBatch, WalkEntry, WalkEntryRef, Walker, batch::BatchIndex};
 
 /// Sorts `entries` into `Path::cmp` order, the way `sort(true)` promises.
 pub(crate) fn sort_entries(walker: &Walker, entries: &mut [WalkEntry]) {
@@ -43,6 +43,39 @@ pub(crate) fn sort_entries(walker: &Walker, entries: &mut [WalkEntry]) {
         }),
         None if cfg!(unix) => entries.sort_by(compare_multi_root_unix),
         None => entries.sort_by(|left, right| left.path().cmp(right.path())),
+    }
+}
+
+/// Sorts `indices` into the exact `Path::cmp` order [`sort_entries`] produces
+/// for a [`WalkBatch`].
+pub(crate) fn sort_batch_indices(walker: &Walker, batch: &WalkBatch, indices: &mut [BatchIndex]) {
+    match shared_prefix_len(walker) {
+        Some(start) => indices.sort_by(|&left, &right| {
+            let left = batch.entry_at(left);
+            let right = batch.entry_at(right);
+            compare_below_root(left.path_bytes(), right.path_bytes(), start)
+        }),
+        None if cfg!(unix) => indices.sort_by(|&left, &right| {
+            compare_multi_root_unix_ref(batch.entry_at(left), batch.entry_at(right))
+        }),
+        None => indices.sort_by(|&left, &right| {
+            batch
+                .entry_at(left)
+                .path()
+                .cmp(batch.entry_at(right).path())
+        }),
+    }
+}
+
+fn compare_multi_root_unix_ref(left: WalkEntryRef<'_>, right: WalkEntryRef<'_>) -> Ordering {
+    if Arc::ptr_eq(left.shared_root(), right.shared_root()) {
+        compare_below_root(
+            left.path_bytes(),
+            right.path_bytes(),
+            left.shared_root().relative_start,
+        )
+    } else {
+        left.path().cmp(right.path())
     }
 }
 
