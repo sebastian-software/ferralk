@@ -8,18 +8,10 @@ import {
   MonoWide,
 } from "ferramenta-family/monografie";
 
-import {
-  corpus,
-  ferralk,
-  lowerFirst,
-  palamedes,
-  registryNote,
-  samples,
-  spelled,
-} from "./home-data";
+import { corpus, lowerFirst, palamedes, registryNote, samples, spelled } from "./home-data";
 import { SpeedComparison } from "./speed-comparison";
 
-/* The homepage's engine chapters: policy, speed, verification and fit. */
+/* The homepage's engine chapters: speed, policy, verification and fit. */
 
 const { speed } = samples;
 const { measured } = speed;
@@ -34,8 +26,8 @@ export function Policy() {
   return (
     <MonoSection
       id="policy"
-      title="One engine for the search. Your policy around it."
-      standfirst="Build tools, linters and indexers need a file list they can explain. Every choice the walker makes has a documented default and a switch that changes it."
+      title="Explicit policy. Zero hidden magic."
+      standfirst="Build tools, linters and indexers need file lists they can explain. Every default is documented and every behavior switch is opt-in."
     >
       <MonoWide>
         <MonoTerms
@@ -43,24 +35,24 @@ export function Policy() {
           columns={2}
           items={[
             {
-              term: "Git ignores, when you ask",
+              term: "Git ignores, on demand",
               description:
-                "Opt in to .gitignore and .ignore files. Nested rules and Git’s own settings are checked against Git itself.",
+                "Opt in to .gitignore and .ignore files. Nested rules and Git configuration are verified directly against Git’s own check-ignore.",
             },
             {
-              term: "Parallel or one by one",
+              term: "Parallel, batched, or pooled",
               description:
-                "Collect with a thread budget, take entries as they arrive, or decide about each entry with your own function while the walk runs in parallel.",
+                "Collect owned entries, stream into a callback, or pair WalkPool with arena-backed collect_batch() for repeated walks at peak speed.",
             },
             {
-              term: "Errors next to the result",
+              term: "Errors beside the result",
               description:
-                "A folder that cannot be read is reported beside the files, as in the search above. You can skip such errors instead, or stop at the first one.",
+                "Unreadable folders are reported next to matched entries by default — or configure the walk to skip them or stop at the first error.",
             },
             {
-              term: "The pattern language you mean",
+              term: "Deliberate pattern features",
               description:
-                "Wildcards stay inside one folder, as in a shell. The double star, braces and extglob groups are on in the walker and opt-in in the matcher.",
+                "Single * stays inside one folder like a shell. Recursive **, braces and extglob groups are on in the walker and opt-in in the matcher.",
             },
           ]}
         />
@@ -103,32 +95,27 @@ export function Speed() {
   return (
     <MonoSection
       id="speed"
-      title="Less walking shows up in the time."
-      standfirst="The fastest pure-Rust glob matcher and parallel walker in these benchmarks: ahead of ignore, jwalk, walkdir and every Node.js library measured, and ahead of Zig's zlob 1.8 on the Linux kernel — both when the pattern names its folders and when every folder has to be read."
+      title="Less walking shows up in the clock."
+      standfirst="The fastest pure-Rust glob matcher and parallel walker in these benchmarks — ahead of ignore, jwalk, walkdir and every Node.js library measured, and ahead of Zig’s zlob 1.8 on the Linux kernel whether folders are named or every folder is read."
     >
       <MonoPassage
         note={{
           figure: measured.repository.files.toLocaleString("en-US"),
-          children: `files in the ${measured.repository.label} ${measured.repository.tag}, which every walker searched`,
+          children: `files in the ${measured.repository.label} ${measured.repository.tag}, searched by every walker`,
         }}
       >
         <p>
-          Finding files comes first in almost every build, lint and test run, and a tool that
-          watches for changes repeats it again and again. Its cost grows with everything in the
-          project, including the folders nobody asked about.
+          Every arm below found the exact same files on the same checkout of the{" "}
+          {measured.repository.label}. Switch between named folders, every folder, and single-path
+          matching.
         </p>
       </MonoPassage>
-      <p>
-        The chart compares the same searches over the same checkout of the{" "}
-        {measured.repository.label}. Switch between a search that names two of its folders, a search
-        through every folder, and matching a single path.
-      </p>
       <MonoWide>
         <SpeedComparison
           after={
             <p>
-              The published comparison also covers React, Home Assistant, jwalk, walkdir, fast-glob,
-              glob and the native directory readers.{" "}
+              The full comparison also covers React, Home Assistant, jwalk, walkdir, fast-glob, glob
+              and the native directory readers.{" "}
               <Link to="/evidence/benchmarks/">Every arm, its command and its limits</Link>
             </p>
           }
@@ -145,23 +132,15 @@ export function Verification() {
     <MonoSection
       id="verification"
       title="Held to a frozen reference."
-      standfirst="Glob matching is full of small decisions. Ferralk writes each one down as a case, together with the tool its answer comes from."
+      standfirst={`Independent pure Rust — no C ABI, no Zig runtime — replayed on every pull request against ${corpus.cases.toLocaleString("en-US")} checked-in cases.`}
     >
       <MonoPassage note={{ term: note.title, children: note.body }}>
         <p>
-          Ferralk learns from zlob, a fast glob library written in Zig. Its matching and walking
-          behavior was recorded from zlob {corpus.zlobVersion} and frozen, so a new zlob release can
-          never move the expectations. The implementation is independent: plain Rust with its own
-          API and no C interface.
+          Every promised behavior is locked down across {corpus.topics} topics, frozen from zlob{" "}
+          {corpus.zlobVersion} and pinned Git releases. {corpus.decided} deliberate divergences each
+          name the decision record that explains them.
         </p>
       </MonoPassage>
-      <p>
-        Every behavior the project promises lives in a checked-in collection of{" "}
-        {corpus.cases.toLocaleString("en-US")} cases in {corpus.topics} topics, and each case names
-        where its expected answer comes from. {corpus.decided} of them record a deliberate
-        difference from the reference, each with the decision record that explains it. CI replays
-        every case on every pull request, and a pinned Git replays the ignore cases.
-      </p>
       <MonoProofs
         className="fk-proofs"
         items={[
@@ -185,15 +164,15 @@ const FIT_TERMS = [
     term: "Search the disk",
     description: (
       <>
-        Add the walker with <code>cargo add ferralk</code>. It includes the matcher.
+        Add <code>cargo add ferralk</code> for the parallel walker and matcher together.
       </>
     ),
   },
   {
-    term: "Match paths you already have",
+    term: "Match paths in memory",
     description: (
       <>
-        Add only the matcher with <code>cargo add ferralk-glob</code>, without the walker’s
+        Add <code>cargo add ferralk-glob</code> when you already hold the paths and want minimal
         dependencies.
       </>
     ),
@@ -208,24 +187,24 @@ const FIT_TERMS = [
     ),
   },
   {
-    term: "Not included",
+    term: "Deliberately out of scope",
     description:
-      "Reading the files it finds, watching them for changes, or a command-line tool. Ferralk hands your program the list.",
+      "File reading, filesystem watching, or a CLI. Ferralk hands your tool the file list fast and stays out of the way.",
   },
 ];
 
 export function Fit() {
   return (
-    <MonoSection id="fit" title="A focused engine. Your tool around it.">
-      <p>
-        Ferralk is {lowerFirst(ferralk.what)}. It {lowerFirst(ferralk.does)} It finds the files and
-        leaves the work on them to your program.
-      </p>
+    <MonoSection
+      id="fit"
+      title="Two crates. Take only what you need."
+      standfirst="Drop in the parallel walker for disk discovery, or the zero-unsafe matcher on its own."
+    >
       <MonoWide>
         <MonoTerms prose items={FIT_TERMS} />
       </MonoWide>
       <MonoCredit>
-        <Link to="/guide/migration/">Coming from zlob?</Link>
+        <Link to="/guide/migration/">Coming from zlob, ignore or walkdir?</Link>
       </MonoCredit>
     </MonoSection>
   );
