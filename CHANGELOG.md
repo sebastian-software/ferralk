@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.0](https://github.com/sebastian-software/ferralk/compare/v1.3.0...v1.4.0) (2026-12-07)
+
+
+### Features
+
+* **homepage:** tighten copy and surface code and benchmarks above the fold ([#540](https://github.com/sebastian-software/ferralk/issues/540)) ([2579127](https://github.com/sebastian-software/ferralk/commit/2579127f4898e022427a7a59b37a90c4175334db))
+
+
+### Bug Fixes
+
+* bound directory-link traversal and glob analysis ([#542](https://github.com/sebastian-software/ferralk/issues/542)) ([14e6471](https://github.com/sebastian-software/ferralk/commit/14e647122dda102622bfba1bc8be6b3c41315d66))
+
 ## [1.3.0](https://github.com/sebastian-software/ferralk/compare/v1.2.1...v1.3.0) (2026-11-29)
 
 

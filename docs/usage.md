@@ -647,10 +647,10 @@ selection is part of the [1.x contract](stability.md):
 
 ```toml
 # Linux: native backend (the default).
-ferralk = "1.3.0" # x-release-please-version
+ferralk = "1.4.0" # x-release-please-version
 
 # Linux: portable std::fs backend instead.
-ferralk = { version = "1.3.0", default-features = false } # x-release-please-version
+ferralk = { version = "1.4.0", default-features = false } # x-release-please-version
 ```
 
 `native-linux` is a default feature that selects nothing outside Linux, so a
@@ -665,7 +665,7 @@ with `default-features = false` when a policy forbids the native reader's
 `native-macos` remains opt-in and experimental, outside the 1.x contract:
 
 ```toml
-ferralk = { version = "1.3.0", features = ["native-macos"] } # x-release-please-version
+ferralk = { version = "1.4.0", features = ["native-macos"] } # x-release-please-version
 ```
 
 It links Darwin's private `__getdirentries64` stub: it is what libc's
