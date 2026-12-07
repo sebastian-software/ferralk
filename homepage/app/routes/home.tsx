@@ -11,7 +11,7 @@ import {
 } from "ferramenta-family/monografie";
 import { WORKSHOP } from "ferramenta-family/registry";
 
-import { corpus, ferralk, lowerFirst } from "../components/home-data";
+import { corpus, ferralk, lowerFirst, samples } from "../components/home-data";
 import { Fit, Policy, Speed, Verification } from "../components/home-engine";
 import { Explainer, Names, Pruning } from "../components/home-reading";
 import { rustVersion, version } from "../data/site.json";
@@ -22,13 +22,24 @@ export const meta: ArdoMetaFunction = () => [
   {
     name: "description",
     content:
-      "A glob matcher and parallel file walker in Rust. Name the folders in your pattern and Ferralk leaves the rest closed, keeps native file names intact and makes every traversal choice explicit.",
+      "Pure-Rust glob matcher and parallel file walker. Prune folders from your pattern before opening them, preserve native byte filenames and outpace ignore, walkdir and zlob.",
   },
 ];
 // oxlint-disable-next-line react/only-export-components -- Ardo reads the route layout.
 export const handle = { layout: "bare" };
 
 const releaseLine = version.split(".").slice(0, 2).join(".");
+const { measured, tasks } = samples.speed;
+const rootsTask = tasks.find((task) => task.id === "roots");
+const matchTask = tasks.find((task) => task.id === "match");
+const ignoreRoots = rootsTask?.rows.find((row) => row.id === "ignore");
+if (!rootsTask || !matchTask || !ignoreRoots) {
+  throw new Error("Homepage speed highlights are missing from home-samples.json.");
+}
+const kernelFiles = measured.repository.files.toLocaleString("en-US");
+const rootsTime = `${rootsTask.ferralk.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${rootsTask.unit}`;
+const matchTime = `${matchTask.ferralk.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${matchTask.unit}`;
+const ignoreSpeedup = `${ignoreRoots.ratio.toFixed(1)}×`;
 
 function Actions() {
   return (
@@ -50,26 +61,25 @@ function Opening() {
       instrumentLabel="Ferralk's instrument: a steel rail with an engraved scale that forks into three branches, each ending at a tabbed file leaf. A rust-brown arm pivots from the fork toward one branch, and a dark block stops the lower branch halfway."
       kicker={`Ferralk ${releaseLine}, ${lowerFirst(ferralk.what)} for Rust`}
       title="Find files. Skip whole folders."
-      subtitle="Name the folders, and the rest stays closed."
-      standfirst={`Every build tool, linter and indexer starts by finding files: all TypeScript sources, every test, everything except the dependencies. You describe them with a glob pattern such as src/**/*.ts. Ferralk is a Rust library that matches those patterns and walks the folders on disk to find them, in parallel. It reads the pattern before it walks, so folders that cannot hold a match are never opened. ${ferralk.audience}`}
+      subtitle="Parallel glob walking in pure Rust, pruned before a folder opens."
+      standfirst={`Ferralk reads your glob pattern first, skips every folder that cannot match, and walks the rest in parallel. In a ${kernelFiles}-file ${measured.repository.label} checkout, a query limited to fs and net took ${rootsTime}, ${ignoreSpeedup} as fast as ignore. Ferralk preserves native byte paths and has no C or Zig dependencies.`}
       actions={<Actions />}
       facts={[
         {
-          value: <em>{corpus.cases.toLocaleString("en-US")}</em>,
-          label: "recorded cases, each naming where its answer comes from",
+          value: <em>{rootsTime}</em>,
+          label: "search limited to the Linux kernel's fs and net folders",
         },
-        { value: "Bytes", label: "file names matched as stored, never converted to text" },
         {
-          value: (
-            <>
-              <em>2</em> crates
-            </>
-          ),
-          label: "the walker, and the matcher on its own",
+          value: <em>{matchTime}</em>,
+          label: "per path match in pure Rust, zero unsafe code in the matcher",
+        },
+        {
+          value: <em>{corpus.cases.toLocaleString("en-US")}</em>,
+          label: "checked-in conformance cases against zlob, Git and fast-glob",
         },
         {
           value: `Rust ${rustVersion}+`,
-          label: "MIT or Apache-2.0, no unsafe code in the matcher",
+          label: "2 crates, raw byte paths, MIT or Apache-2.0",
         },
       ]}
     />
@@ -78,11 +88,11 @@ function Opening() {
 
 // Keys are written out: minified builds do not keep function names.
 const chapters = [
-  { key: "explainer", Chapter: Explainer },
   { key: "pruning", Chapter: Pruning },
-  { key: "names", Chapter: Names },
-  { key: "policy", Chapter: Policy },
   { key: "speed", Chapter: Speed },
+  { key: "explainer", Chapter: Explainer },
+  { key: "policy", Chapter: Policy },
+  { key: "names", Chapter: Names },
   { key: "verification", Chapter: Verification },
   { key: "fit", Chapter: Fit },
 ];
@@ -115,8 +125,8 @@ export default function HomePage() {
       <Origin />
       <div id="start">
         <MonoClosing
-          title="Start with the file list."
-          standfirst="Add the walker to search the disk, or only the matcher for paths you already hold. Both read the glob patterns your users already write."
+          title="Start with a faster file list."
+          standfirst="Add ferralk for parallel disk search, or ferralk-glob for standalone path matching. Familiar glob syntax, pure Rust, zero C toolchain."
           actions={<Actions />}
           links={
             <>
