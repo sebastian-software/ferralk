@@ -259,6 +259,10 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
     directory_depth: usize,
     context: TraversalContext<'_>,
 ) -> EntryAction {
+    #[cfg(windows)]
+    if windows_normalizes_name(entry.name().as_encoded_bytes()) {
+        return EntryAction::Skip;
+    }
     let glob_bytes_scratch = context.glob_bytes_scratch;
     #[cfg(not(windows))]
     let _ = glob_bytes_scratch;
@@ -392,6 +396,16 @@ pub(crate) fn classify_entry<B: DirectoryBackend + ?Sized>(
         && !git_ignored
         && !exclude_proves_no_re_admission
         && walker.may_descend_at(context.root, depth, bytes);
+    if descend && followed_link && !walker.reserve_followed_link() {
+        return EntryAction::Failed {
+            descend: None,
+            failure: EntryFailure {
+                operation: WalkOperation::ReadDir,
+                path: path.to_path_buf(),
+                source: std::io::Error::other("walk exceeded its directory symlink descent limit"),
+            },
+        };
+    }
     // What the kind filters count this entry as. A listing reports a symlink as
     // a symlink and nothing about its target, so left alone the filters read
     // every unfollowed symlink as a non-directory. Resolving costs one stat and
@@ -573,4 +587,23 @@ mod tests {
             size_of::<RootTask>(),
         );
     }
+}
+
+/// Win32 may address another object when opening non-verbatim paths with these names.
+#[cfg(windows)]
+fn windows_normalizes_name(name: &[u8]) -> bool {
+    if name.ends_with(b".") || name.ends_with(b" ") {
+        return true;
+    }
+    let stem = name.split(|&byte| byte == b'.').next().unwrap_or(name);
+    let stem = stem.trim_ascii_end();
+    [b"CON".as_slice(), b"PRN", b"AUX", b"NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        || (stem.len() >= 4
+            && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"))
+            && matches!(
+                &stem[3..],
+                [b'1'..=b'9'] | b"\xc2\xb9" | b"\xc2\xb2" | b"\xc2\xb3"
+            ))
 }
