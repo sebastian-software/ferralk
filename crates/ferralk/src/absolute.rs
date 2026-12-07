@@ -249,6 +249,7 @@ pub(crate) fn rewrite_in(
     // A metacharacter anywhere ends the part of the pattern that is a plain
     // path, and only a plain path can be compared against the root.
     let magic = first_metacharacter(pattern);
+    let metacharacters = std::cell::OnceCell::new();
     let mut offset = pattern_prefix;
     let root_is_unc = syntax == Syntax::Windows && root[..root_prefix] == *b"//";
     for (root_component_index, root_component) in components(&root[root_prefix..]).enumerate() {
@@ -265,8 +266,13 @@ pub(crate) fn rewrite_in(
             let component = if magic.is_some_and(|at| at < offset + component.len()) {
                 // Only escaped syntax may stand here, spelling the root's own
                 // name; anything else could cover names besides the root's.
-                let Some(literal) = escaped_literal(pattern, offset, component.len(), syntax)
-                else {
+                let Some(literal) = escaped_literal(
+                    pattern,
+                    offset,
+                    component.len(),
+                    syntax,
+                    metacharacters.get_or_init(|| crate::metacharacters(pattern)),
+                ) else {
                     return Err(PatternError::new(
                         source_offset_after_deverbatimize(source_pattern, syntax, offset),
                         "a wildcard at or above the walk root cannot be made relative to it",
@@ -437,7 +443,13 @@ const PATTERN_SYNTAX: &[u8] = b"\\*?[]{}(),|!@+";
 /// On Windows an escape of a byte Windows forbids in a name is refused too. No
 /// root can contain one, so comparing would only turn `C:/repo\*`, a path
 /// joined with the wrong separator, from an error into a silent miss.
-fn escaped_literal(pattern: &[u8], start: usize, len: usize, syntax: Syntax) -> Option<Vec<u8>> {
+fn escaped_literal(
+    pattern: &[u8],
+    start: usize,
+    len: usize,
+    syntax: Syntax,
+    metacharacters: &[bool],
+) -> Option<Vec<u8>> {
     let end = start + len;
     let mut literal = Vec::with_capacity(len);
     let mut index = start;
@@ -451,7 +463,7 @@ fn escaped_literal(pattern: &[u8], start: usize, len: usize, syntax: Syntax) -> 
             }
             literal.push(escaped);
             index += 2;
-        } else if crate::is_metacharacter_at(pattern, index) {
+        } else if metacharacters[index] {
             return None;
         } else {
             literal.push(pattern[index]);
