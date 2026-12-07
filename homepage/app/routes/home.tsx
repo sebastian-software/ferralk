@@ -62,12 +62,12 @@ function Opening() {
       kicker={`Ferralk ${releaseLine}, ${lowerFirst(ferralk.what)} for Rust`}
       title="Find files. Skip whole folders."
       subtitle="Parallel glob walking in pure Rust, pruned before a folder opens."
-      standfirst={`Ferralk reads your glob pattern first, skips every folder that cannot match, and walks the rest in parallel. On the ${kernelFiles}-file ${measured.repository.label}, named-folder searches finish in ${rootsTime} — ${ignoreSpeedup} faster than ignore — with native byte paths and zero C or Zig dependencies.`}
+      standfirst={`Ferralk reads your glob pattern first, skips every folder that cannot match, and walks the rest in parallel. In a ${kernelFiles}-file ${measured.repository.label} checkout, a query limited to fs and net took ${rootsTime}, ${ignoreSpeedup} as fast as ignore. Ferralk preserves native byte paths and has no C or Zig dependencies.`}
       actions={<Actions />}
       facts={[
         {
           value: <em>{rootsTime}</em>,
-          label: `named-folder search across ${kernelFiles} Linux kernel files`,
+          label: "search limited to the Linux kernel's fs and net folders",
         },
         {
           value: <em>{matchTime}</em>,

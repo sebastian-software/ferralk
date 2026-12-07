@@ -40,7 +40,7 @@ export function Explainer() {
     <MonoSection
       id="overview"
       title="Shell semantics, zero surprises."
-      standfirst="One glob language across the walker and standalone matcher: * stays inside one folder, ** crosses directories, braces expand alternatives, and leading dots stay hidden unless you ask."
+      standfirst="A single * stays inside one folder. The walker enables recursive **, brace alternatives and extglobs by default. Wildcards skip leading dots unless you enable hidden-name matching."
     >
       <MonoPassage
         note={{
@@ -51,8 +51,9 @@ export function Explainer() {
         }}
       >
         <p>
-          Toggle the patterns below to see how <code>ferralk-glob</code> evaluates the same five
-          paths — using the exact rules the walker applies on disk.
+          The standalone matcher requires you to enable recursive <code>**</code>, braces and
+          extglobs. The specimen below uses <code>PatternOptions::walker()</code> to enable all
+          three.
         </p>
       </MonoPassage>
       <MatcherSpecimen />
