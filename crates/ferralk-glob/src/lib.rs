@@ -5337,7 +5337,7 @@ struct WalkerComponent {
     kind: WalkerComponentKind,
     /// The first literal dot in this component, when it still has a
     /// determinate location in the caller's unexpanded source bytes.
-    offset: Option<usize>,
+    offset: DiagnosticOffset,
     /// Where an empty component is. It has no byte of its own, so it is
     /// located at a separator next to it: the one that closes it (the repeated
     /// separator in `src//x`), or for a trailing one the separator that opens
@@ -5350,7 +5350,7 @@ impl WalkerComponent {
     const fn opened_at(offset: Option<usize>) -> Self {
         Self {
             kind: WalkerComponentKind::Empty,
-            offset: None,
+            offset: DiagnosticOffset(None),
             separator: DiagnosticOffset(offset),
         }
     }
@@ -5375,7 +5375,7 @@ impl WalkerComponent {
         match (self.kind, byte) {
             (WalkerComponentKind::Empty, b'.') => {
                 self.kind = WalkerComponentKind::Dot;
-                self.offset = offset;
+                self.offset = DiagnosticOffset(offset);
             }
             (WalkerComponentKind::Dot, b'.') => self.kind = WalkerComponentKind::Parent,
             (
@@ -5383,7 +5383,7 @@ impl WalkerComponent {
                 _,
             ) => {
                 self.kind = WalkerComponentKind::Other;
-                self.offset = None;
+                self.offset = DiagnosticOffset(None);
             }
             (WalkerComponentKind::Other, _) => {}
         }
@@ -5391,7 +5391,7 @@ impl WalkerComponent {
 
     fn wildcard(&mut self) {
         self.kind = WalkerComponentKind::Other;
-        self.offset = None;
+        self.offset = DiagnosticOffset(None);
     }
 
     fn append(&mut self, other: Self) {
@@ -5401,9 +5401,9 @@ impl WalkerComponent {
                     self.separator = other.separator;
                 }
             }
-            WalkerComponentKind::Dot => self.push_literal(b'.', other.offset),
+            WalkerComponentKind::Dot => self.push_literal(b'.', other.offset.0),
             WalkerComponentKind::Parent => {
-                self.push_literal(b'.', other.offset);
+                self.push_literal(b'.', other.offset.0);
                 self.push_literal(b'.', None);
             }
             WalkerComponentKind::Other => self.wildcard(),
@@ -5603,13 +5603,13 @@ impl WalkerPathSummary {
         if self.all_empty_or_dot {
             return Some(WalkerPathProblem {
                 viability: WalkerPathViability::Root,
-                offset: self.last_nonempty.and_then(|component| component.offset),
+                offset: self.last_nonempty.and_then(|component| component.offset.0),
             });
         }
         if let Some(component) = self.first_parent {
             return Some(WalkerPathProblem {
                 viability: WalkerPathViability::ParentComponent,
-                offset: component.offset,
+                offset: component.offset.0,
             });
         }
         if self
@@ -5618,12 +5618,12 @@ impl WalkerPathSummary {
         {
             return Some(WalkerPathProblem {
                 viability: WalkerPathViability::TrailingDot,
-                offset: self.last_nonempty.and_then(|component| component.offset),
+                offset: self.last_nonempty.and_then(|component| component.offset.0),
             });
         }
         self.first_dot.map(|component| WalkerPathProblem {
             viability: WalkerPathViability::DotComponent,
-            offset: component.offset,
+            offset: component.offset.0,
         })
     }
 }
@@ -5713,6 +5713,7 @@ impl CompiledExtglob {
         let mut states = vec![WalkerPathState::new(self.leading_dot_is_normalized)];
         let mut index = 0;
         while let Some(step) = self.steps.get(index) {
+            budget.charge(states.len().saturating_sub(1), index)?;
             match step {
                 ExtglobStep::Separator { .. } => {
                     let offset = self
@@ -5859,7 +5860,7 @@ impl ExtglobGroup {
                     // every attempted transition before it can allocate, so
                     // an adversarial sequence of distinct groups is bounded
                     // by the same limit as the matcher IR.
-                    budget.charge(1, self.start)?;
+                    budget.charge(arm.walker_path_shape.components.len().max(1), self.start)?;
                     let mut state = state.clone();
                     if arm.walker_path_shape.has_separator() {
                         state.append_shape(&arm.walker_path_shape);
@@ -6380,20 +6381,19 @@ impl SourceProvenance {
     fn offset_at(&self, index: usize) -> Option<usize> {
         match self {
             Self::Contiguous { source_start } => Some(source_start + index),
-            Self::Spans(spans) => spans.iter().find_map(|span| {
-                (index >= span.output_start && index - span.output_start < span.len)
-                    .then_some(span.source_start + index - span.output_start)
-            }),
+            Self::Spans(spans) => {
+                let position = spans.partition_point(|span| span.output_start <= index);
+                let span = spans.get(position.checked_sub(1)?)?;
+                let relative = index - span.output_start;
+                (relative < span.len).then(|| span.source_start + relative)
+            }
         }
     }
 
     fn span_count_in(&self, start: usize, end: usize) -> usize {
         match self {
             Self::Contiguous { .. } => usize::from(start < end),
-            Self::Spans(spans) => spans
-                .iter()
-                .filter(|span| span.output_start < end && span.output_start + span.len > start)
-                .count(),
+            Self::Spans(spans) => provenance_range(spans, start, end).len(),
         }
     }
 
@@ -6414,7 +6414,7 @@ impl SourceProvenance {
                 len: end - start,
             }),
             Self::Spans(spans) => {
-                for span in spans {
+                for span in provenance_range(spans, start, end) {
                     let span_end = span.output_start + span.len;
                     let overlap_start = span.output_start.max(start);
                     let overlap_end = span_end.min(end);
@@ -6448,6 +6448,15 @@ impl SourceProvenance {
         self.append_range(start, end, 0, &mut spans);
         Ok(Self::Spans(spans))
     }
+}
+
+fn provenance_range(spans: &[SourceSpan], start: usize, end: usize) -> &[SourceSpan] {
+    if start >= end {
+        return &[];
+    }
+    let first = spans.partition_point(|span| span.output_start + span.len <= start);
+    let last = spans.partition_point(|span| span.output_start < end);
+    &spans[first..last]
 }
 
 /// One brace-expanded byte sequence and its compact source provenance.

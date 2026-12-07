@@ -814,6 +814,9 @@ impl WalkOptions {
     /// Follows directory symlinks discovered below a walk root while retaining
     /// an ancestor-chain cycle guard.
     ///
+    /// Each walk allows up to 4096 directory-link descents across all roots
+    /// and workers. Further links are reported through [`ErrorPolicy`].
+    ///
     /// A root supplied to [`Walker::new`] or [`Walker::add_root`] is always
     /// opened as a directory, so a root that is a symlink to a directory is
     /// traversed even when this option is `false`. This option controls only
@@ -2551,6 +2554,7 @@ pub struct Walker {
     git_ignore_case: Option<bool>,
     git_precompose_unicode: Option<bool>,
     wildcard_mode: WildcardMode,
+    followed_links: Arc<std::sync::atomic::AtomicUsize>,
     /// The worker budget, or 0 for the default, which is resolved when a walk
     /// starts: probing the host costs a handful of system calls (CPU affinity
     /// and cgroup limits), which a walker built per small walk or given an
@@ -2621,6 +2625,7 @@ impl Walker {
             git_ignore_case: None,
             git_precompose_unicode: None,
             wildcard_mode: WildcardMode::default(),
+            followed_links: Arc::default(),
             threads: 0,
         }
     }
@@ -3709,6 +3714,7 @@ impl Walker {
     /// entry: the default worker budget, for a walker that was given none,
     /// and each root's merged extension prefilter.
     fn prepare_walk(&mut self) {
+        self.followed_links = Arc::default();
         if self.threads == 0 {
             self.threads = thread_budget::default_threads();
         }
@@ -3723,6 +3729,16 @@ impl Walker {
                 root.filesystem = std::sync::OnceLock::new();
             }
         }
+    }
+
+    pub(crate) fn reserve_followed_link(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        self.followed_links
+            .fetch_update(Relaxed, Relaxed, |count| {
+                (count < 4_096).then_some(count + 1)
+            })
+            .is_ok()
     }
 
     fn may_descend_into(&self, root: usize, relative: &[u8]) -> bool {
@@ -4453,21 +4469,60 @@ fn prefilter_of_every_alternative(
 /// an unpaired one is an ordinary byte. Shared with the absolute-pattern rewrite
 /// so that "how far is this pattern a plain path" has one answer.
 pub(crate) fn first_metacharacter(pattern: &[u8]) -> Option<usize> {
-    (0..pattern.len()).find(|&index| is_metacharacter_at(pattern, index))
+    for (index, &byte) in pattern.iter().enumerate() {
+        match byte {
+            b'*' | b'?' | b'[' | b'\\' => return Some(index),
+            b'{' => {
+                return metacharacters(pattern)
+                    .into_iter()
+                    .position(|matched| matched);
+            }
+            b'@' | b'+' | b'!' if pattern.get(index + 1) == Some(&b'(') => {
+                return metacharacters(pattern)
+                    .into_iter()
+                    .position(|matched| matched);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
-/// Whether the byte at `index` stops `pattern` from being a literal path there,
-/// by the rule [`first_metacharacter`] applies. A backslash counts: it is
-/// where an escape starts, and the caller decides what an escape may spell.
-pub(crate) fn is_metacharacter_at(pattern: &[u8], index: usize) -> bool {
-    match pattern[index] {
-        b'*' | b'?' | b'[' | b'\\' => true,
-        b'{' => has_closing_brace(pattern, index),
-        b'@' | b'+' | b'!' => {
-            pattern.get(index + 1) == Some(&b'(') && has_closing_parenthesis(pattern, index + 1)
+/// Mark syntax in one pass so unmatched openers do not repeatedly scan the suffix.
+pub(crate) fn metacharacters(pattern: &[u8]) -> Vec<bool> {
+    let mut matched = vec![false; pattern.len()];
+    let mut braces = Vec::new();
+    let mut parentheses = Vec::new();
+    let mut extglob_opener = None;
+    let mut index = 0;
+    while let Some(&byte) = pattern.get(index) {
+        match byte {
+            b'\\' => {
+                matched[index] = true;
+                index += 2;
+                continue;
+            }
+            b'*' | b'?' | b'[' => matched[index] = true,
+            b'{' => braces.push(index),
+            b'}' => {
+                if let Some(open) = braces.pop() {
+                    matched[open] = true;
+                }
+            }
+            b'@' | b'+' | b'!' if pattern.get(index + 1) == Some(&b'(') => {
+                extglob_opener = Some(index);
+            }
+            b'(' => parentheses.push(extglob_opener.take()),
+            b')' => {
+                if let Some(Some(open)) = parentheses.pop() {
+                    matched[open] = true;
+                }
+            }
+            _ => {}
         }
-        _ => false,
+        index += 1;
     }
+    matched
 }
 
 fn literal_pattern_root(pattern: &[u8]) -> Option<Vec<u8>> {
@@ -4562,52 +4617,6 @@ fn final_extension(path: &[u8]) -> Option<&[u8]> {
 
 fn is_path_separator(byte: &u8) -> bool {
     *byte == b'/' || (cfg!(windows) && *byte == b'\\')
-}
-
-fn has_closing_brace(pattern: &[u8], open: usize) -> bool {
-    let mut depth = 0_usize;
-    let mut index = open;
-    while index < pattern.len() {
-        if pattern[index] == b'\\' {
-            index += 2;
-            continue;
-        }
-        match pattern[index] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    false
-}
-
-fn has_closing_parenthesis(pattern: &[u8], open: usize) -> bool {
-    let mut depth = 0_usize;
-    let mut index = open;
-    while index < pattern.len() {
-        if pattern[index] == b'\\' {
-            index += 2;
-            continue;
-        }
-        match pattern[index] {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    false
 }
 
 /// A backend-specific capability retained when a child directory is queued.
