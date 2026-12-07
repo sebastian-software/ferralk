@@ -3734,11 +3734,17 @@ impl Walker {
     pub(crate) fn reserve_followed_link(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
 
-        self.followed_links
-            .fetch_update(Relaxed, Relaxed, |count| {
-                (count < 4_096).then_some(count + 1)
-            })
-            .is_ok()
+        let mut count = self.followed_links.load(Relaxed);
+        while count < 4_096 {
+            match self
+                .followed_links
+                .compare_exchange_weak(count, count + 1, Relaxed, Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => count = actual,
+            }
+        }
+        false
     }
 
     fn may_descend_into(&self, root: usize, relative: &[u8]) -> bool {
