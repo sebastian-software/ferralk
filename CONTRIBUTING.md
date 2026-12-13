@@ -224,14 +224,19 @@ fuzz lockfile, and the annotated lines to this shape.
 
 Tags stay `v<version>` (`include-component-in-tag: false`) so the existing
 release history continues. A `Release-As: <version>` footer on `main` still
-overrides the proposed version. Publishing the GitHub release runs
-`.github/workflows/publish.yml`, which publishes `ferralk-glob` and then
-`ferralk`.
+overrides the proposed version. After creating the GitHub release, Release
+Please dispatches `.github/workflows/publish.yml` on the release tag with
+the same tag as input. The workflow verifies the release commit is on
+`main`, checks that both crate versions match the tag, runs tests and corpus
+checks, and packages both crates. It then publishes `ferralk-glob` followed
+by `ferralk` through Trusted Publishing in the `crates-release` environment.
+Dispatch without a tag input to run the package checks without uploading.
 
 ### Recovering a partial crate release
 
-Re-run the original failed Publish crates run on its original release revision.
-The publisher checks each exact version in the crates.io sparse index, skips
+Re-run the failed Publish crates workflow or dispatch it on the original
+release tag with the same tag as input. For example,
+`gh workflow run publish.yml --ref v1.4.0 -f tag=v1.4.0`. The publisher checks each exact version in the crates.io sparse index, skips
 versions already published, and waits for the first crate to become visible
 before uploading its dependent. Yanked versions, registry lookup failures, and
 Cargo permission or validation errors remain failures. A completed release is a
