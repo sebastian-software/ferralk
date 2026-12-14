@@ -58,42 +58,7 @@
   text-indent: -4ch;
 }
 
-/* The matcher's paths, each with its verdict. */
-.fk-paths {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-.fk-paths li {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 4px 16px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--mono-hair-2);
-}
-.fk-paths li:first-child {
-  padding-top: 0;
-}
-.fk-paths code {
-  font: 400 14px/1.5 var(--mono-mono);
-  color: var(--mono-ink-3);
-  overflow-wrap: anywhere;
-}
-.fk-paths span {
-  font: 400 13px/1.5 var(--mono-sans);
-  color: var(--mono-ink-3);
-}
-.fk-paths li[data-selected] code {
-  color: var(--mono-ink);
-}
-.fk-paths li[data-selected] span {
-  font-weight: 600;
-  color: var(--mono-ink);
-}
-
 /* The walk's result and its errors. */
-.fk-found,
 .fk-errors {
   list-style: none;
   margin: 0;
@@ -101,14 +66,10 @@
   font: 400 13px/1.6 var(--mono-mono);
   color: var(--mono-ink);
 }
-.fk-found li,
 .fk-errors li {
   padding: 6px 0;
   border-bottom: 1px solid var(--mono-hair-2);
   overflow-wrap: anywhere;
-}
-.fk-found li:first-child {
-  padding-top: 0;
 }
 .fk-errors code {
   display: block;

@@ -95,6 +95,15 @@ try {
 async function verifyHomepage(page, origin) {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(new URL("/", origin).href, { waitUntil: "load" });
+  const shots = page.locator("img.mono-photograph");
+  assert.equal(await shots.count(), 6);
+  assert.equal(
+    await shots.evaluateAll((images) => new Set(images.map((image) => image.src)).size),
+    6,
+  );
+  await page.locator(".mono-enlarge").first().click();
+  await page.locator("dialog[open]").waitFor();
+  await page.keyboard.press("Escape");
   await verifyMatcher(page);
   await verifyWalk(page);
   await verifyChart(page);
@@ -103,21 +112,38 @@ async function verifyHomepage(page, origin) {
 async function verifyMatcher(page) {
   const section = page.locator("#overview");
   await section.getByText("Five paths, three selected", { exact: true }).waitFor();
-  await section.getByRole("button", { name: "*.ts", exact: true }).click();
+  const selected = section.locator(".mono-file-tree [data-selected] code");
+  for (const [pattern, files] of [
+    ["**/*.ts", ["main.ts", "main.ts", "main.test.ts"]],
+    ["src/**/*.{ts,tsx}", ["main.ts", "main.test.ts", "button.tsx"]],
+    ["**/!(*.test).ts", ["main.ts", "main.ts"]],
+    ["*.ts", ["main.ts"]],
+  ]) {
+    await section.getByRole("button", { name: pattern, exact: true }).click();
+    assert.deepEqual(await selected.allTextContents(), files);
+  }
   await section.getByText("Five paths, one selected", { exact: true }).waitFor();
 }
 async function verifyWalk(page) {
   const example = page.locator("#example");
   const choices = example.getByRole("group", { name: "Search", exact: true });
   await example.getByText("Three files found", { exact: true }).waitFor();
+  const matches = example.locator(".mono-file-tree [data-selected]");
+  assert.equal(await matches.count(), 3);
   assert.match(await example.textContent(), /None\./);
   await choices.getByRole("button", { name: "Whole project", exact: true }).click();
   await example.getByText("Four files found", { exact: true }).waitFor();
-  assert.match(await example.textContent(), /public\/legacy\.ts/);
+  assert.equal(await matches.count(), 4);
+  assert.equal(await matches.filter({ hasText: "legacy.ts" }).count(), 1);
+  await example.getByText("Unreadable", { exact: true }).waitFor();
   assert.match(await example.textContent(), /Permission denied/);
+  await verifyIgnoredFiles(example, choices, matches);
+}
+async function verifyIgnoredFiles(example, choices, matches) {
   await choices.getByRole("button", { name: "Without ignore rules", exact: true }).click();
   await example.getByText("Five files found", { exact: true }).waitFor();
-  assert.match(await example.textContent(), /node_modules\/vendor\/index\.ts/);
+  assert.equal(await matches.count(), 5);
+  assert.equal(await matches.filter({ hasText: "index.ts" }).count(), 2);
   await example.locator("summary").click();
   assert.match(await example.textContent(), /pgdata\/base\.ts/);
   await example.locator("summary").click();

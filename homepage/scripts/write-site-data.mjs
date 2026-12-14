@@ -1,5 +1,6 @@
 /* eslint-disable security/detect-non-literal-fs-filename -- Source and output paths come from the repository-owned document manifest. */
 import { highlightCode } from "ardo/vite";
+import { paperTheme } from "ferramenta-family/syntax";
 import assert from "node:assert/strict";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
@@ -81,7 +82,7 @@ if (corpus.zlob + corpus.git + corpus.fastGlob + corpus.handwritten !== corpus.c
 await writeData("corpus.json", corpus);
 
 // Build-time Rust syntax highlighting for the homepage's walk specimen, using
-// the same Ferriki highlighter and light theme Ardo uses on documentation pages.
+// Ferriki with the shared family theme.
 const homeSamples = JSON.parse(await readFile(new URL("home-samples.json", data), "utf8"));
 const walkCode = Object.fromEntries(
   await Promise.all(
@@ -110,7 +111,7 @@ function walkQuerySource(pattern, gitIgnore) {
 }
 
 async function highlightRustLines(source) {
-  const html = await highlightCode(source, "rust", { theme: "github-light-default" });
+  const html = await highlightCode(source, "rust", { theme: paperTheme });
   const start = html.indexOf("<code>");
   const end = html.lastIndexOf("</code>");
   assert(start !== -1 && end > start, "Ferriki did not render a <code> block.");
@@ -131,7 +132,7 @@ function parseHighlightedLine(lineHtml, rawLine) {
   const rawTokens = [
     ...inner.matchAll(/<span style="color:(#[\da-f]{3,8})">([^<]*)<\/span>/gi),
   ].map(([, color, text]) => ({
-    color: color.toUpperCase() === "#6E7781" ? "#59636E" : color,
+    color,
     text: decodeHtml(text),
   }));
   const indent = rawLine.length - rawLine.trimStart().length;

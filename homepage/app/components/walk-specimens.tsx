@@ -2,6 +2,7 @@ import { useState } from "ardo/react";
 import {
   MonoCaption,
   MonoFacing,
+  MonoFileTree,
   MonoSegmented,
   MonoSheet,
   MonoWide,
@@ -88,17 +89,15 @@ export function MatcherSpecimen() {
           label={capitalized(`${spelled(matcher.paths.length)} paths, ${spelled(count)} selected`)}
           meta={current.pattern}
         >
-          <ul className="fk-paths" aria-live="polite">
-            {matcher.paths.map((path, index) => {
-              const selected = current.matches[index] === true;
-              return (
-                <li key={path} data-selected={selected ? "" : undefined}>
-                  <code>{path}</code>
-                  <span>{selected ? "selected" : "not selected"}</span>
-                </li>
-              );
-            })}
-          </ul>
+          <div aria-live="polite">
+            <MonoFileTree
+              label="Paths checked against the pattern"
+              files={matcher.paths.map((path, index) => {
+                const selected = current.matches[index] === true;
+                return { path, selected, status: selected ? "Selected" : "No match" };
+              })}
+            />
+          </div>
         </MonoSheet>
       </MonoFacing>
       <MonoCaption>
@@ -117,20 +116,45 @@ const QUERY_LABELS: Record<string, string> = {
 
 type WalkQuery = (typeof walk.queries)[number];
 
-/** What one search found, and the errors it met on the way. */
+/** Show every file in the fixture, including paths the walker never reads. */
 function WalkResult({ query }: { query: WalkQuery }) {
   return (
     <MonoSheet
       label={capitalized(`${spelled(query.paths.length)} files found`)}
-      meta="result.entries()"
+      meta="Project tree"
     >
-      <ul className="fk-found">
-        {query.paths.map((path) => (
-          <li key={path}>
-            <code>{path}</code>
-          </li>
-        ))}
-      </ul>
+      <MonoFileTree
+        label="Project files"
+        files={walk.files.map((path) => {
+          const selected = query.paths.includes(path);
+          const unreadable =
+            path.startsWith(`${walk.unreadable}/`) &&
+            query.errors.some((entry) => entry.error.endsWith(`/${walk.unreadable}`));
+          return {
+            path,
+            selected,
+            status: selected ? "Found" : unreadable ? "Unreadable" : "Skipped",
+          };
+        })}
+      />
+    </MonoSheet>
+  );
+}
+
+const QUERY_NOTES: Record<string, string> = {
+  scoped:
+    "The pattern starts at src and packages. Both contain source files. The walker never needs to open pgdata, so its permissions don’t matter.",
+  unscoped:
+    "Starting at the project root adds public/legacy.ts. Ferralk also tries to read pgdata and reports the failure alongside the files it found.",
+  unignored:
+    "The same pattern now reaches node_modules/vendor/index.ts. The hidden .cache folder still stays out because wildcards skip leading dots by default.",
+};
+
+function WalkExplanation({ query }: { query: WalkQuery }) {
+  return (
+    <>
+      <p className="fk-sub">Why these files?</p>
+      <p className="fk-clear">{QUERY_NOTES[query.id]}</p>
       <p className="fk-sub">Errors, from result.errors()</p>
       {query.errors.length === 0 ? (
         <p className="fk-clear">None.</p>
@@ -144,7 +168,7 @@ function WalkResult({ query }: { query: WalkQuery }) {
           ))}
         </ul>
       )}
-    </MonoSheet>
+    </>
   );
 }
 
@@ -188,14 +212,14 @@ export function WalkSpecimen() {
       <MonoFacing className="fk-facing" aria-live="polite">
         <MonoSheet label="The search, in Rust" meta="Walker">
           <HighlightedLines lines={highlighted} />
+          <WalkExplanation query={current} />
         </MonoSheet>
         <WalkResult query={current} />
       </MonoFacing>
       <MonoCaption>
-        Real output of ferralk {renderedWith} in a small project built for this page. Its{" "}
-        <code>{walk.unreadable}</code> folder cannot be read, like a database folder that belongs to
-        another user. A search that has to look inside reports that next to its result; a search
-        whose pattern names other folders never tries.
+        The tree shows all {spelled(walk.files.length)} files in the sample project. Check marks
+        show the paths returned by Ferralk {renderedWith}. The test runs with read access to{" "}
+        <code>{walk.unreadable}</code> denied.
       </MonoCaption>
       <ProjectFiles />
     </MonoWide>

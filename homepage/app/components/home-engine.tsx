@@ -1,12 +1,14 @@
+import type { ReactNode } from "ardo/react";
+
 import { ArdoLink as Link } from "ardo/runtime";
 import {
+  MonoChapter,
   MonoCredit,
-  MonoPassage,
   MonoProofs,
-  MonoSection,
   MonoTerms,
   MonoWide,
 } from "ferramenta-family/monografie";
+import { proof, speed as trays } from "ferramenta-family/photography/ferralk";
 
 import { corpus, lowerFirst, palamedes, registryNote, samples, spelled } from "./home-data";
 import { SpeedComparison } from "./speed-comparison";
@@ -24,10 +26,12 @@ const measuredOn = new Date(`${measured.date}T00:00:00Z`).toLocaleDateString("en
 
 export function Policy() {
   return (
-    <MonoSection
+    <MonoChapter
       id="policy"
-      title="Explicit policy. Zero hidden magic."
-      standfirst="Build tools, linters and indexers need file lists they can explain. Every default is documented and every behavior switch is opt-in."
+      label="04 / Walker options"
+      tone="sheet"
+      title="What should the build do with an error?"
+      lead="A code index can keep useful results from readable folders. A release build may need to stop at the first missing input. Choose how Ferralk reports errors and which paths it sees."
     >
       <MonoWide>
         <MonoTerms
@@ -58,9 +62,9 @@ export function Policy() {
         />
       </MonoWide>
       <MonoCredit>
-        <Link to="/guide/usage/">Every default and the switch that changes it</Link>
+        <Link to="/guide/usage/">Every default and the switch that changes it&nbsp;→</Link>
       </MonoCredit>
-    </MonoSection>
+    </MonoChapter>
   );
 }
 
@@ -91,56 +95,61 @@ function Conditions() {
   );
 }
 
-export function Speed() {
+export function Speed({ summary }: { summary: ReactNode }) {
   return (
-    <MonoSection
+    <MonoChapter
       id="speed"
-      title="Less walking shows up in the clock."
-      standfirst="The fastest pure-Rust glob matcher and parallel walker in these benchmarks — ahead of ignore, jwalk, walkdir and every Node.js library measured, and ahead of Zig’s zlob 1.8 on the Linux kernel whether folders are named or every folder is read."
+      label="02 / Performance"
+      tone="graphite"
+      photo={{ ...trays, position: "left" }}
+      title="Start closer to the files."
+      lead={
+        <>
+          <p>{summary}</p>
+          <p>
+            Naming folders cuts the search down before the first directory read. Parallel workers
+            share the remaining directories. Switch to a full scan to see how much the starting
+            point matters.
+          </p>
+        </>
+      }
     >
-      <MonoPassage
-        note={{
-          figure: measured.repository.files.toLocaleString("en-US"),
-          children: `files in the ${measured.repository.label} ${measured.repository.tag}, searched by every walker`,
-        }}
-      >
-        <p>
-          Every arm below found the exact same files on the same checkout of the{" "}
-          {measured.repository.label}. Switch between named folders, every folder, and single-path
-          matching.
-        </p>
-      </MonoPassage>
       <MonoWide>
         <SpeedComparison
           after={
             <p>
               The full comparison also covers React, Home Assistant, jwalk, walkdir, fast-glob, glob
               and the native directory readers.{" "}
-              <Link to="/evidence/benchmarks/">Every arm, its command and its limits</Link>
+              <Link to="/evidence/benchmarks/">Benchmark commands and limitations&nbsp;→</Link>
             </p>
           }
           conditions={<Conditions />}
         />
       </MonoWide>
-    </MonoSection>
+    </MonoChapter>
   );
 }
 
 export function Verification() {
   const note = registryNote("Keep the reference, replace the runtime");
   return (
-    <MonoSection
+    <MonoChapter
       id="verification"
-      title="Held to a frozen reference."
-      standfirst={`Independent pure Rust — no C ABI, no Zig runtime — replayed on every pull request against ${corpus.cases.toLocaleString("en-US")} checked-in cases.`}
+      label="06 / Verification"
+      photo={{ ...proof, position: "right" }}
+      tone="sheet"
+      title="Will it find the same files?"
+      lead={
+        <>
+          <p>
+            Each pull request replays {corpus.cases.toLocaleString("en-US")} cases across{" "}
+            {corpus.topics} topics. The tests record where Ferralk follows zlob {corpus.zlobVersion}{" "}
+            and Git, and document {corpus.decided} deliberate differences.
+          </p>
+          <p>{note.body}</p>
+        </>
+      }
     >
-      <MonoPassage note={{ term: note.title, children: note.body }}>
-        <p>
-          Every promised behavior is locked down across {corpus.topics} topics, frozen from zlob{" "}
-          {corpus.zlobVersion} and pinned Git releases. {corpus.decided} deliberate divergences each
-          name the decision record that explains them.
-        </p>
-      </MonoPassage>
       <MonoProofs
         className="fk-proofs"
         items={[
@@ -152,9 +161,9 @@ export function Verification() {
       />
       <MonoCredit>
         Counted from the corpus folder of the repository.{" "}
-        <Link to="/evidence/verification/">How the verification works</Link>
+        <Link to="/evidence/verification/">How the verification works&nbsp;→</Link>
       </MonoCredit>
-    </MonoSection>
+    </MonoChapter>
   );
 }
 
@@ -164,7 +173,7 @@ const FIT_TERMS = [
     term: "Search the disk",
     description: (
       <>
-        Add <code>cargo add ferralk</code> for the parallel walker and matcher together.
+        Run <code>cargo add ferralk</code> for the parallel walker and matcher together.
       </>
     ),
   },
@@ -172,7 +181,7 @@ const FIT_TERMS = [
     term: "Match paths in memory",
     description: (
       <>
-        Add <code>cargo add ferralk-glob</code> when you already hold the paths and want minimal
+        Run <code>cargo add ferralk-glob</code> when you already hold the paths and want minimal
         dependencies.
       </>
     ),
@@ -195,17 +204,18 @@ const FIT_TERMS = [
 
 export function Fit() {
   return (
-    <MonoSection
+    <MonoChapter
       id="fit"
+      label="07 / Integration"
       title="Two crates. Take only what you need."
-      standfirst="Drop in the parallel walker for disk discovery, or the zero-unsafe matcher on its own."
+      lead="Drop in the parallel walker for disk discovery, or the zero-unsafe matcher on its own."
     >
       <MonoWide>
         <MonoTerms prose items={FIT_TERMS} />
       </MonoWide>
       <MonoCredit>
-        <Link to="/guide/migration/">Coming from zlob, ignore or walkdir?</Link>
+        <Link to="/guide/migration/">Coming from zlob, ignore or walkdir?&nbsp;→</Link>
       </MonoCredit>
-    </MonoSection>
+    </MonoChapter>
   );
 }
