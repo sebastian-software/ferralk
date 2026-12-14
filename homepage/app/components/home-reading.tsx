@@ -1,90 +1,95 @@
 import { ArdoLink as Link } from "ardo/runtime";
-import { MonoCredit, MonoPassage, MonoSection } from "ferramenta-family/monografie";
+import { MonoChapter, MonoCredit } from "ferramenta-family/monografie";
+import { names, pattern, roots } from "ferramenta-family/photography/ferralk";
 
-import { registryNote } from "./home-data";
 import { BytesSpecimen, MatcherSpecimen, WalkSpecimen } from "./walk-specimens";
-
-/* The homepage's specimen chapters: pruning in Rust, glob rules, byte names. */
 
 export function Pruning() {
   return (
-    <MonoSection
+    <MonoChapter
       id="example"
-      title="Read the pattern first. Leave the rest closed."
-      standfirst="Most walkers list every folder and filter afterward. Ferralk pulls fixed roots from your glob and skips subtrees that cannot match before touching disk."
+      label="01 / Search scope"
+      tone="sheet"
+      title="Which folders can stay closed?"
+      photo={{ ...roots, position: "right" }}
+      lead={
+        <>
+          <p>
+            Ask for TypeScript files in <code>src</code> and <code>packages</code>. Ferralk can
+            start there because the pattern names both folders. A locked database directory
+            elsewhere in the project never gets in the way.
+          </p>
+          <p>
+            Switch to the whole project. You’ll find one more file and get a permission error. Turn
+            off ignore rules to see what the vendor folder adds.
+          </p>
+        </>
+      }
     >
-      <MonoPassage
-        note={{
-          side: "right",
-          term: "Ignore rules",
-          children:
-            "Opt-in .gitignore and .ignore rules close ignored trees like node_modules before their contents are read.",
-        }}
-      >
-        <p>
-          A pattern like <code>{"{src,packages}/**/*.{ts,tsx}"}</code> already says where matches
-          can live. Switch the query below to compare what Ferralk finds — and which unreadable
-          folders it never even opens.
-        </p>
-      </MonoPassage>
       <WalkSpecimen />
       <MonoCredit>
-        <Link to="/guide/usage/">Matching, defaults and error handling</Link>
+        <Link to="/guide/usage/">Matching, defaults and error handling&nbsp;→</Link>
       </MonoCredit>
-    </MonoSection>
+    </MonoChapter>
   );
 }
 
 export function Explainer() {
   return (
-    <MonoSection
+    <MonoChapter
       id="overview"
-      title="Shell semantics, zero surprises."
-      standfirst="A single * stays inside one folder. The walker enables recursive **, brace alternatives and extglobs by default. Wildcards skip leading dots unless you enable hidden-name matching."
+      label="03 / Glob patterns"
+      title="How far does a star reach?"
+      photo={{ ...pattern, position: "right" }}
+      lead={
+        <>
+          <p>
+            A glob is a short way to describe a set of paths. <code>*.ts</code> matches a TypeScript
+            file in the current folder. Add <code>**/</code> and the same search reaches into
+            subfolders too.
+          </p>
+          <p>
+            Try braces to include two extensions, or exclude test files with <code>!(…)</code>. The
+            walker enables these features by default. This standalone matcher uses{" "}
+            <code>PatternOptions::walker()</code> for the same behavior.
+          </p>
+        </>
+      }
     >
-      <MonoPassage
-        note={{
-          side: "right",
-          term: "Path component",
-          children:
-            "One folder or file name between slashes. Single * never crosses /, so src/components/button.tsx takes **.",
-        }}
-      >
-        <p>
-          The standalone matcher requires you to enable recursive <code>**</code>, braces and
-          extglobs. The specimen below uses <code>PatternOptions::walker()</code> to enable all
-          three.
-        </p>
-      </MonoPassage>
       <MatcherSpecimen />
       <MonoCredit>
         <Link to="/guide/usage/#match-paths-deliberately">
-          Match paths you already hold with ferralk-glob
+          Match paths you already hold with ferralk-glob&nbsp;→
         </Link>
       </MonoCredit>
-    </MonoSection>
+    </MonoChapter>
   );
 }
 
 export function Names() {
-  const note = registryNote("A file name is not always a string");
   return (
-    <MonoSection
+    <MonoChapter
       id="names"
-      title="Raw bytes in. Real paths out."
-      standfirst="Most file names are valid UTF-8. The ones that are not still belong to real files — and lossy text conversion merges them into one name."
+      label="05 / Native paths"
+      title="Two files. One misleading name."
+      photo={{ ...names, position: "left" }}
+      lead={
+        <>
+          <p>
+            The last byte on these cards differs. Decode both as UTF-8 and replace invalid bytes
+            with the same symbol, and the difference disappears.
+          </p>
+          <p>
+            Ferralk matches raw bytes on Unix and a lossless encoding on Windows. The path you get
+            back still identifies the file you found. Compare the two Latin-1 names below.
+          </p>
+        </>
+      }
     >
-      <MonoPassage note={{ side: "right", term: note.title, children: note.body }}>
-        <p>
-          Ferralk matches raw bytes on Unix and a lossless encoding on Windows, never converting
-          paths through UTF-8 first. Every path the walker returns can be opened back, and distinct
-          files stay distinct.
-        </p>
-      </MonoPassage>
       <BytesSpecimen />
       <MonoCredit>
-        <Link to="/reference/patterns/">The path contract</Link>
+        <Link to="/reference/patterns/">How Ferralk handles paths&nbsp;→</Link>
       </MonoCredit>
-    </MonoSection>
+    </MonoChapter>
   );
 }

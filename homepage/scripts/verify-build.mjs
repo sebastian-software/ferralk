@@ -46,8 +46,12 @@ function verifyHomepage(html) {
       throw new Error(`Preserve the published homepage anchor #${id}.`);
     }
   }
-  if (!html.includes('data-product="ferralk"')) {
-    throw new Error("The homepage opening should show Ferralk's own instrument.");
+  if (
+    !html.includes('data-product="ferralk"') ||
+    !html.includes('data-placement="opening"') ||
+    !html.includes('class="mono-file-tree"')
+  ) {
+    throw new Error("The homepage opening should include the Ferralk photograph and project tree.");
   }
   if (!/<ol class="fk-lines fk-code">[\s\S]*?<span style="color:#/i.test(html)) {
     throw new Error("The homepage's Rust walk specimen must render syntax-highlighted tokens.");
