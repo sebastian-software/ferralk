@@ -14,6 +14,12 @@ const pageFiles = await Promise.all(expectedPages.map(async (page) => [page, awa
 const linkCount = await verifyRenderedPages(pageFiles);
 verifyFocusableMarkdownCodeBlocks(await read("guide/getting-started/index.html"));
 verifyFocusableMarkdownTables(await read("reference/patterns/index.html"));
+const adoption = await read("evidence/palamedes/index.html");
+const walker = adoption
+  .match(/<code class="language-rust">[\s\S]*?<\/code>/gu)
+  ?.find((block) => block.includes("Walker"));
+if (!walker?.includes('<span style="color:'))
+  throw new Error("Highlight the Palamedes walker fragment as Rust.");
 const { version } = JSON.parse(
   await readFile(new URL("../app/data/site.json", import.meta.url), "utf8"),
 );

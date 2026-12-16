@@ -22,7 +22,12 @@ for (const section of ["reference", "evidence", "architecture", "contributing", 
 for (const document of documents) {
   const source = await readFile(new URL(document.source, repository), "utf8");
   const body = source.startsWith("---\n") ? source.slice(source.indexOf("\n---\n") + 5) : source;
-  const content = rewriteLinks(body.replace(/^# .+\n/, ""), document.source);
+  // This integration fragment needs the caller's context. Keep it out of rustdoc's compiled examples.
+  const page =
+    document.source === "docs/palamedes-adoption.md"
+      ? body.replace("```text\nWalker::new(first)", "```rust\nWalker::new(first)")
+      : body;
+  const content = rewriteLinks(page.replace(/^# .+\n/, ""), document.source);
   const destination = new URL(`${document.path}.md`, routes);
   await mkdir(new URL(".", destination), { recursive: true });
   await writeFile(destination, `---\ntitle: ${JSON.stringify(document.title)}\n---\n${content}`);
