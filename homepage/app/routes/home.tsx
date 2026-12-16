@@ -62,12 +62,13 @@ export default function HomePage() {
         instrumentLabel: opening.alt,
         kicker: `${ferralk.what} · ${releaseLine} · Rust`,
         title: displayName(ferralk),
-        subtitle: "Find files. Skip whole folders.",
+        subtitle: "Give your build a head start.",
         pitch: (
           <>
-            Your build needs source files. Why open the database folder? Ferralk reads a glob
-            pattern, starts in the folders it names and searches them in parallel.{" "}
-            <a href="#example">Try three searches&nbsp;↓</a>
+            Looking for source files? Ferralk starts in the folders your glob names and searches
+            them in parallel. On our Linux kernel checkout, it found the C files under{" "}
+            <code>fs</code> and <code>net</code> {speedup}× as fast as the <code>ignore</code>{" "}
+            crate. <a href="#example">See which folders it skips&nbsp;↓</a>
           </>
         ),
       }}
