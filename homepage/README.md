@@ -1,14 +1,13 @@
 # Ferralk website
 
 The Ardo 6 site at [ferralk.dev](https://ferralk.dev). Every page wears the
-Monografie header and footer from `ferramenta-family/monografie`
-(`monografie.css`); the homepage reads on the Monografie page, and the
-documentation keeps the Ferra reading layout from `ferramenta-family/ferra`
-(`ferra.css`, `ferra-ardo.css`) with Ardo's drawer and search as header actions.
-Shared visual changes belong in the family package. The site styles only its
-homepage specimens and shell seams, in CSS files beside their components under
-`app/components/`, every selector scoped to an `fk-` class; the build checks
-that.
+Monografie header and footer from `ferramenta-family/monografie`. The homepage
+wears the dark Foundry surface (`homeTheme="foundry"` in `app/root.tsx`); the
+documentation keeps the light Monografie reading layout with Ardo's drawer and
+search as header actions. Shared visual changes belong in the family package.
+The site styles only its homepage specimens and a few seams, in
+`app/components/home.css`, every selector scoped to an `fk-` class; the build
+checks that.
 
 From this directory:
 
@@ -36,16 +35,23 @@ Everything the homepage shows is generated into the committed
 `app/data/home-samples.json` by `scripts/render-home-samples.mjs`; nobody edits
 it by hand:
 
-- The matcher, walk and byte-name specimens are real output of `samples/`, a
-  small program that depends on the published `ferralk` and `ferralk-glob`
-  crates from crates.io at the exact versions pinned in `samples/Cargo.toml`
-  (its own Cargo workspace, outside the repository's). The JSON records that
-  version. The walk builds its project in a temporary directory and needs a
-  Unix filesystem and a user other than root. After a release reaches
-  crates.io, raise both pins and run `pnpm sample:write`.
+- The matcher, walk, ignore-rule and byte-name specimens are real output of
+  `samples/`, a small program that depends on the published `ferralk` and
+  `ferralk-glob` crates from crates.io at the exact versions pinned in
+  `samples/Cargo.toml` (its own Cargo workspace, outside the repository's). The
+  JSON records that version. After a release reaches crates.io, raise both pins
+  and run `pnpm sample:write`.
+- The walks build their projects in temporary directories and need a Unix
+  filesystem and a user other than root: the program locks each folder in turn
+  to observe which ones a walk opens. The ignore samples also need `git`, and
+  fail when `git check-ignore` disagrees with Ferralk.
+- The first program on the page is `samples/examples/first.rs`, shown with what
+  it prints.
 - The speed comparison comes from the published tables in
   `docs/benchmark-evidence.md`, with the date, machine, revision and Ferralk
-  version recorded there.
+  version recorded there. The script fails when a Rust or Node.js library is
+  ahead of Ferralk in any cell, because the headline says none is.
+- The Palamedes times come from `docs/palamedes-adoption.md`.
 
 `pnpm sample:check` fails when the committed file no longer matches. The corpus
 counts change with every new case, so `write-site-data.mjs` derives them from

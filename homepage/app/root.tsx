@@ -63,6 +63,7 @@ export default function Root() {
       repository="https://github.com/sebastian-software/ferralk"
       sections={sections}
       components={{ input: TaskStatus }}
+      homeTheme="foundry"
       homeClassName="fk-home"
       docsClassName="fk-docs"
       footer={

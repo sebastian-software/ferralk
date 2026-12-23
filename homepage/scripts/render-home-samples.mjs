@@ -2,12 +2,14 @@
 /**
  * Writes app/data/home-samples.json, everything the homepage shows:
  *
- * - the matcher, walk and byte-name specimens, printed by homepage/samples, a
- *   small program that depends on the published ferralk and ferralk-glob
- *   crates from crates.io at the exact versions pinned in
+ * - the matcher, walk, ignore-rule and byte-name specimens, printed by
+ *   homepage/samples, a small program that depends on the published ferralk and
+ *   ferralk-glob crates from crates.io at the exact versions pinned in
  *   homepage/samples/Cargo.toml;
+ * - the first program, homepage/samples/examples/first.rs, and what it prints;
  * - the speed comparison, read from the published tables in
- *   docs/benchmark-evidence.md.
+ *   docs/benchmark-evidence.md, and Palamedes' own measurement in
+ *   docs/palamedes-adoption.md.
  *
  * The corpus counts change with every new case, so write-site-data.mjs derives
  * them at build time instead.
@@ -21,7 +23,6 @@ import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { format } from "oxfmt";
 
-const root = fileURLToPath(new URL("../../", import.meta.url));
 const check = process.argv.includes("--check");
 const destination = new URL("../app/data/home-samples.json", import.meta.url);
 const repository = (path) => new URL(`../../${path}`, import.meta.url);
@@ -39,29 +40,44 @@ if (!check && pinned !== release) {
     `Rendering with ferralk ${pinned}; the current release is ${release}. Update the pins in homepage/samples/Cargo.toml once ${release} is on crates.io.`,
   );
 }
-const specimens = JSON.parse(
+const targetDirectory = fileURLToPath(new URL("../../target/homepage-samples", import.meta.url));
+const samplesDirectory = fileURLToPath(new URL("../samples/", import.meta.url));
+/** Runs a program of homepage/samples in that folder and returns what it prints. */
+const run = (...target) =>
   execFileSync(
     "cargo",
-    [
-      "run",
-      "--locked",
-      "--quiet",
-      "--manifest-path",
-      "homepage/samples/Cargo.toml",
-      "--target-dir",
-      "target/homepage-samples",
-    ],
-    { cwd: root, encoding: "utf8" },
-  ),
+    ["run", "--locked", "--quiet", "--target-dir", targetDirectory, ...target],
+    {
+      cwd: samplesDirectory,
+      encoding: "utf8",
+    },
+  );
+const specimens = JSON.parse(run("--bin", "ferralk-homepage-samples"));
+const first = {
+  source: await readFile(new URL("../samples/examples/first.rs", import.meta.url), "utf8"),
+  output: run("--example", "first"),
+};
+assert.match(first.output, /^\.\/examples\/first\.rs$/m, "The first program should find itself.");
+const queryOf = ({ queries }, id) => {
+  const found = queries.find((entry) => entry.id === id);
+  assert(found, `The samples have no ${id} query.`);
+  return found;
+};
+const { walk, scopes } = specimens;
+assert.equal(queryOf(walk, "scoped").errors.length, 0, "The scoped walk should not open pgdata.");
+assert.equal(queryOf(walk, "unscoped").errors.length, 1, "The broad walk should report pgdata.");
+// What the homepage says about names, stars and excludes.
+const opensDependencies = (id) => queryOf(scopes, id).opened.includes("packages/api/node_modules");
+assert.equal(opensDependencies("named"), false, "Named folders should keep node_modules closed.");
+assert.equal(
+  opensDependencies("star"),
+  true,
+  "A star before src should open every package folder.",
 );
-const { walk } = specimens;
-const query = (id) => walk.queries.find((entry) => entry.id === id);
-assert.equal(query("scoped")?.errors.length, 0, "The scoped walk should never open pgdata.");
-assert.equal(query("unscoped")?.errors.length, 1, "The broad walk should report pgdata.");
+assert.equal(opensDependencies("exclude"), false, "The exclude should keep node_modules closed.");
 
 // The speed comparison: the current comparison in docs/benchmark-evidence.md,
-// as times relative to Ferralk. The chart shows the Linux kernel, the largest
-// of the three repositories; the evidence page has all three.
+// every published library on all three repositories.
 const evidence = await readFile(repository("docs/benchmark-evidence.md"), "utf8");
 const current = evidence.split("\n## Current comparison, ")[1]?.split("\n## ")[0];
 assert(current, "The current comparison is missing from the benchmark evidence.");
@@ -96,15 +112,6 @@ function table(heading) {
       .map((cell) => cell.trim().replaceAll("*", "").replaceAll("`", "")),
   );
 }
-/** A cell from a table with a header row: the row named `name`, the column named `column`. */
-function cell(rows, name, column) {
-  const [header, , ...body] = rows;
-  const index = header.indexOf(column);
-  assert(index > 0, `No "${column}" column.`);
-  const row = body.find(([label]) => label === name);
-  assert(row, `No "${name}" row.`);
-  return row[index];
-}
 const TIMES = { ms: /^([\d.]+) ms$/, ns: /^([\d.]+) ns$/ };
 const unit = (text, suffix) => {
   const value = TIMES[suffix].exec(text)?.[1];
@@ -112,20 +119,29 @@ const unit = (text, suffix) => {
   return Number(value);
 };
 
-const KERNEL = "Linux kernel";
-const repositoryRow = current
-  .split("\n")
-  .find((line) => line.startsWith(`| [${KERNEL}]`))
-  ?.split("|")
-  .slice(1, -1)
-  .map((entry) => entry.trim().replaceAll("`", ""));
-assert(repositoryRow, "The repository table has no Linux kernel row.");
-const [, tag, files, everyPattern, everyMatches, namedPattern, namedMatches] = repositoryRow;
-const named = table("### Search named folders");
-const every = table("### Search every folder");
-const matcher = table("### Match one path");
-const ms = (rows, name) => unit(cell(rows, name, KERNEL), "ms");
-const ns = (name) => unit(cell(matcher, name, "Match"), "ns");
+const REPOSITORIES = [
+  { id: "linux", label: "Linux kernel" },
+  { id: "react", label: "React" },
+  { id: "home-assistant", label: "Home Assistant" },
+];
+const repositories = REPOSITORIES.map(({ id, label }) => {
+  const row = current
+    .split("\n")
+    .find((line) => line.startsWith(`| [${label}]`))
+    ?.split("|")
+    .slice(1, -1)
+    .map((entry) => entry.trim().replaceAll("`", ""));
+  assert(row, `The repository table has no ${label} row.`);
+  const [, tag, files, everyPattern, everyMatches, namedPattern, namedMatches] = row;
+  return {
+    id,
+    label,
+    tag,
+    files: count(files),
+    every: { pattern: everyPattern, matches: count(everyMatches) },
+    named: { pattern: namedPattern, matches: count(namedMatches) },
+  };
+});
 
 const matcherBench = await readFile(repository("tools/bench/benches/matcher.rs"), "utf8");
 const commonCase = {
@@ -134,20 +150,69 @@ const commonCase = {
 };
 assert(commonCase.pattern && commonCase.path, "The matcher benchmark's common case moved.");
 
-/** Each task: Ferralk's arm and three alternatives, as times relative to Ferralk. */
-function task({ id, unit: taskUnit, own }, alternatives) {
-  return {
-    id,
-    unit: taskUnit,
-    ferralk: own,
-    rows: alternatives.map(({ id: tool, label, value }) => ({
-      id: tool,
-      label,
-      value,
-      ratio: Number((value / own).toFixed(2)),
-    })),
-  };
+/** Who each published row is: how it is labeled and what it is written in. */
+const LIBRARIES = {
+  "Ferralk (WalkPool::collect_batch)": { id: "pool", label: "Ferralk with WalkPool", kind: "own" },
+  Ferralk: { id: "ferralk", label: "Ferralk", kind: "own" },
+  "zlob 1.8.3": { id: "zlob", label: "zlob", kind: "Zig" },
+  "ignore, pruning written by hand": {
+    id: "ignore-pruned",
+    label: "ignore",
+    note: "pruned by hand",
+    kind: "Rust",
+  },
+  "ignore, globs as overrides": {
+    id: "ignore",
+    label: "ignore",
+    note: "globs as overrides",
+    kind: "Rust",
+  },
+  "jwalk + globset": { id: "jwalk", label: "jwalk + globset", kind: "Rust" },
+  "walkdir + globset, serial": {
+    id: "walkdir",
+    label: "walkdir + globset",
+    note: "one thread",
+    kind: "Rust",
+  },
+  "glob, serial": { id: "glob", label: "glob", note: "one thread", kind: "Rust" },
+  "tinyglobby (Node.js)": { id: "tinyglobby", label: "tinyglobby", kind: "Node.js" },
+  "fast-glob (Node.js)": { id: "fast-glob-node", label: "fast-glob", kind: "Node.js" },
+  "glob (Node.js)": { id: "glob-node", label: "glob", kind: "Node.js" },
+  "fdir + picomatch (Node.js)": { id: "fdir", label: "fdir + picomatch", kind: "Node.js" },
+  wax: { id: "wax", label: "wax", kind: "Rust" },
+  globset: { id: "globset", label: "globset", kind: "Rust" },
+  "fast-glob (Rust)": { id: "fast-glob", label: "fast-glob", kind: "Rust" },
+  glob: { id: "glob", label: "glob", kind: "Rust" },
+  "glob-match": { id: "glob-match", label: "glob-match", kind: "Rust" },
+  "picomatch (Node.js)": { id: "picomatch", label: "picomatch", kind: "Node.js" },
+  "micromatch (Node.js)": { id: "micromatch", label: "micromatch", kind: "Node.js" },
+  "minimatch (Node.js)": { id: "minimatch", label: "minimatch", kind: "Node.js" },
+};
+
+/** One published table: a row per library, a value or null per column. */
+function task({ id, unit: taskUnit, heading, columns }) {
+  const [header, , ...body] = table(heading);
+  assert.deepEqual(header.slice(1), columns, `The columns of "${heading}" changed.`);
+  const rows = body.map(([name, ...cells]) => {
+    const library = LIBRARIES[name];
+    assert(library, `Name the published row "${name}".`);
+    return {
+      ...library,
+      values: cells.map((text) => (text === "—" ? null : unit(text, taskUnit))),
+    };
+  });
+  const own = rows.find((row) => row.id === "ferralk");
+  assert(own, `"${heading}" has no Ferralk row.`);
+  // The homepage calls Ferralk the fastest pure-Rust option measured, ahead of
+  // every Node.js library: true in each cell, or this fails.
+  for (const row of rows.filter(({ kind }) => kind === "Rust" || kind === "Node.js")) {
+    for (const [index, value] of row.values.entries()) {
+      assert(value === null || value > own.values[index], `${row.label} is ahead in "${heading}".`);
+    }
+  }
+  return { id, unit: taskUnit, rows };
 }
+const walkColumns = REPOSITORIES.map(({ label }) => label);
 const speed = {
   measured: {
     date,
@@ -155,39 +220,42 @@ const speed = {
     ferralk: measuredVersion,
     revision,
     threads: Number(threads),
-    repository: {
-      label: KERNEL,
-      tag,
-      files: count(files),
-      every: { pattern: everyPattern, matches: count(everyMatches) },
-      named: { pattern: namedPattern, matches: count(namedMatches) },
-    },
+    repositories,
     matcher: commonCase,
   },
   tasks: [
-    task({ id: "roots", unit: "ms", own: ms(named, "Ferralk") }, [
-      { id: "ignore", label: "ignore", value: ms(named, "ignore, pruning written by hand") },
-      { id: "tinyglobby", label: "tinyglobby", value: ms(named, "tinyglobby (Node.js)") },
-      { id: "zlob", label: "zlob", value: ms(named, "zlob 1.8.3") },
-    ]),
-    task({ id: "tree", unit: "ms", own: ms(every, "Ferralk") }, [
-      { id: "zlob", label: "zlob", value: ms(every, "zlob 1.8.3") },
-      { id: "ignore", label: "ignore", value: ms(every, "ignore, globs as overrides") },
-      { id: "tinyglobby", label: "tinyglobby", value: ms(every, "tinyglobby (Node.js)") },
-    ]),
-    task({ id: "match", unit: "ns", own: ns("Ferralk") }, [
-      { id: "zlob", label: "zlob", value: ns("zlob 1.8.3") },
-      { id: "globset", label: "globset", value: ns("globset") },
-      { id: "picomatch", label: "picomatch", value: ns("picomatch (Node.js)") },
-    ]),
+    task({ id: "roots", unit: "ms", heading: "### Search named folders", columns: walkColumns }),
+    task({ id: "tree", unit: "ms", heading: "### Search every folder", columns: walkColumns }),
+    task({
+      id: "match",
+      unit: "ns",
+      heading: "### Match one path",
+      columns: ["Match", "Non-match"],
+    }),
   ],
+};
+
+// What Palamedes measured in its own repository when it moved to Ferralk.
+const adoption = await readFile(repository("docs/palamedes-adoption.md"), "utf8");
+const adoptionTime = (arm) => {
+  const prefix = `| ${arm} | `;
+  const row = adoption.split("\n").find((line) => line.startsWith(prefix));
+  assert(row, `The Palamedes report has no "${arm}" row.`);
+  return unit(row.slice(prefix.length).split(" | ")[0].replaceAll("*", ""), "ms");
+};
+const palamedes = {
+  before: adoptionTime("`ignore` serial — what palamedes had"),
+  prunedIgnore: adoptionTime("`ignore` pruned x4 — the #875 plan"),
+  ferralk: adoptionTime("**ferralk x4**"),
 };
 
 const samples = {
   note: "Generated by homepage/scripts/render-home-samples.mjs. Do not edit.",
   renderedWith: { ferralk: pinned },
   ...specimens,
+  first,
   speed,
+  palamedes,
 };
 const formatted = await format("home-samples.json", JSON.stringify(samples));
 assert.equal(formatted.errors.length, 0);

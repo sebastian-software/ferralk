@@ -84,78 +84,143 @@ try {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await capture(page, origin);
   console.log(
-    "Verified all pages at eight widths, the homepage's real-output toggles, chart and menu, navigation, search, focus return, reduced motion and runtime errors.",
+    "Verified all pages at eight widths, the homepage's stages, workbench, chart, dialogs and menu, navigation, search, focus return, reduced motion and runtime errors.",
   );
 } finally {
   await browser?.close();
   await previewServer?.close();
 }
 
-/** The homepage's toggles, the chart's tooltip and the Monografie menu. */
+/** The homepage's photographs, stages, workbench, chart, dialogs and menu. */
 async function verifyHomepage(page, origin) {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(new URL("/", origin).href, { waitUntil: "load" });
-  const shots = page.locator("img.mono-photograph");
-  assert.equal(await shots.count(), 6);
-  assert.equal(
-    await shots.evaluateAll((images) => new Set(images.map((image) => image.src)).size),
-    6,
-  );
-  const opening = page.locator(".mono-hero-art img");
-  assert.equal(await opening.count(), 1);
-  assert.equal(await opening.evaluate((image) => image.closest("a, button") === null), true);
-  await verifyMatcher(page);
+  await verifyPhotographs(page);
+  await verifyHeaderContrast(page);
+  await verifyFigures(page);
   await verifyWalk(page);
+  await verifyWorkbench(page, origin);
   await verifyChart(page);
   await verifyHomepageMenu(page, origin);
 }
-async function verifyMatcher(page) {
-  const section = page.locator("#overview");
-  await section.getByText("Five paths, three selected", { exact: true }).waitFor();
-  const selected = section.locator(".mono-file-tree [data-selected] code");
-  for (const [pattern, files] of [
+/** All six photographs; the opening one returns in the closing band. */
+async function verifyPhotographs(page) {
+  const sources = await page
+    .locator(".mono-banner-photo, .mono-photograph, .mono-interlude img")
+    .evaluateAll(async (images) =>
+      Promise.all(
+        images.map(async (image) => {
+          image.loading = "eager";
+          await image.decode();
+          return image.getAttribute("src");
+        }),
+      ),
+    );
+  assert.equal(sources.length, 7);
+  assert.equal(new Set(sources).size, 6);
+  const opening = page.locator(".mono-banner img.mono-banner-photo");
+  assert.equal(await opening.count(), 1);
+  assert.equal(await opening.evaluate((image) => image.closest("a, button") === null), true);
+}
+/** The dark surface must not swallow the header's controls. */
+async function verifyHeaderContrast(page) {
+  for (const selector of [selectors.homeMenu, selectors.search]) {
+    const channels = await page
+      .locator(selector)
+      .evaluate((button) => getComputedStyle(button).color.match(/\d+/g).slice(0, 3).map(Number));
+    assert(
+      channels.every((channel) => channel > 180),
+      `${selector} is dark on the dark header: ${channels}`,
+    );
+  }
+}
+/** Every opening figure leads to a chapter of its own. */
+async function verifyFigures(page) {
+  const targets = await page
+    .locator(".mono-hero-figures a")
+    .evaluateAll((links) => links.map((link) => link.getAttribute("href")));
+  assert.equal(new Set(targets).size, 4);
+  for (const target of targets) assert.equal(await page.locator(target).count(), 1, target);
+}
+function visibleFiles(section) {
+  return section.locator(".mono-file-tree:visible [data-selected] code");
+}
+async function verifyWalk(page) {
+  const example = page.locator("#example");
+  const files = visibleFiles(example);
+  const skipped = example.locator(".mono-file-tree:visible li", { hasText: "Folder not opened" });
+  const choose = (name) => example.getByRole("button", { name, exact: true }).click();
+  assert.deepEqual(await files.allTextContents(), ["main.ts", "button.tsx", "index.ts"]);
+  assert((await skipped.count()) > 0, "The scoped search should leave folders closed");
+  await choose("Whole project");
+  await example.getByText("Four files found", { exact: true }).waitFor();
+  assert.equal(await files.count(), 4);
+  await example.getByText("Unreadable", { exact: true }).first().waitFor();
+  await example.getByText("Permission denied", { exact: false }).first().waitFor();
+  await choose("Without ignore rules");
+  await example.getByText("Five files found", { exact: true }).waitFor();
+  assert.equal(await files.count(), 5);
+  await choose("Named folders");
+}
+/** Each workbench tab opens its own panel from its anchor and stays accessible. */
+async function verifyWorkbench(page, origin) {
+  const visible = page.locator("[id^=mono-panel-]:visible");
+  for (const id of ["scopes", "globs", "git-rules", "bytes"]) {
+    await page.goto(new URL(`/#${id}`, origin).href, { waitUntil: "load" });
+    await page.locator(`#mono-panel-${id}`).waitFor();
+    assert.equal(await visible.count(), 1, `#${id} opens more than its own panel`);
+    await verifyAccessibility(page, `index.html#${id}`, { name: "desktop" });
+  }
+  await verifySelections(page, "scopes", [
+    ["Folders by name", ["button.ts", "arrow.ts", "main.ts"]],
+    ["A star in the path", ["button.ts", "arrow.ts", "server.ts"]],
+    ["Star and exclude", ["button.ts", "arrow.ts", "server.ts"]],
+  ]);
+  await verifySelections(page, "globs", [
     ["**/*.ts", ["main.ts", "main.ts", "main.test.ts"]],
     ["src/**/*.{ts,tsx}", ["main.ts", "main.test.ts", "button.tsx"]],
     ["**/!(*.test).ts", ["main.ts", "main.ts"]],
     ["*.ts", ["main.ts"]],
-  ]) {
-    await section.getByRole("button", { name: pattern, exact: true }).click();
-    assert.deepEqual(await selected.allTextContents(), files);
+  ]);
+  await verifySelections(page, "git-rules", [
+    ["The closest file wins", ["main.rs", "golden.log", "notes.md"]],
+    ["Ignored folders stay ignored", ["keep.txt", "main.ts"]],
+  ]);
+  await verifySelections(page, "bytes", [
+    [String.raw`caf\xE9.txt`, [String.raw`caf\xE9.txt`]],
+    ["café.txt", ["café.txt"]],
+  ]);
+}
+async function verifySelections(page, tab, choices) {
+  await page.locator(`#${tab}`).click();
+  const panel = page.locator(`#mono-panel-${tab}`);
+  for (const [name, files] of choices) {
+    await panel.getByRole("button", { name, exact: true }).click();
+    assert.deepEqual(await visibleFiles(panel).allTextContents(), files, `${tab}: ${name}`);
   }
-  await section.getByText("Five paths, one selected", { exact: true }).waitFor();
-}
-async function verifyWalk(page) {
-  const example = page.locator("#example");
-  const choices = example.getByRole("group", { name: "Search", exact: true });
-  await example.getByText("Three files found", { exact: true }).waitFor();
-  const matches = example.locator(".mono-file-tree [data-selected]");
-  assert.equal(await matches.count(), 3);
-  assert.match(await example.textContent(), /None\./);
-  await choices.getByRole("button", { name: "Whole project", exact: true }).click();
-  await example.getByText("Four files found", { exact: true }).waitFor();
-  assert.equal(await matches.count(), 4);
-  assert.equal(await matches.filter({ hasText: "legacy.ts" }).count(), 1);
-  await example.getByText("Unreadable", { exact: true }).waitFor();
-  assert.match(await example.textContent(), /Permission denied/);
-  await verifyIgnoredFiles(example, choices, matches);
-}
-async function verifyIgnoredFiles(example, choices, matches) {
-  await choices.getByRole("button", { name: "Without ignore rules", exact: true }).click();
-  await example.getByText("Five files found", { exact: true }).waitFor();
-  assert.equal(await matches.count(), 5);
-  assert.equal(await matches.filter({ hasText: "index.ts" }).count(), 2);
-  await example.locator("summary").click();
-  assert.match(await example.textContent(), /pgdata\/base\.ts/);
-  await example.locator("summary").click();
 }
 async function verifyChart(page) {
   const chart = page.locator("#speed");
+  const rows = chart.getByRole("list").first().getByRole("listitem");
+  assert.match(await rows.first().textContent(), /Ferralk.*1\.00×/);
+  assert.equal(await rows.count(), 7);
+  // zlob is ahead of Ferralk here, and the chart has to say so.
+  await chart.getByRole("button", { name: "Search every folder", exact: true }).click();
+  await chart.getByRole("button", { name: "React", exact: true }).click();
+  assert.match(await rows.filter({ hasText: "zlob" }).textContent(), /0\.\d\d×/);
   await chart.getByRole("button", { name: "Match one path", exact: true }).click();
-  const bar = chart.locator(".mono-bars li").nth(1);
-  await bar.focus();
-  await chart.locator(".mono-tip[data-show]").waitFor();
-  assert.match(await chart.locator(".mono-tip").textContent(), /as long as Ferralk/);
+  assert.match(await rows.filter({ hasText: "globset" }).textContent(), /38\sns/);
+  await verifyFiguresDialog(page, chart);
   assert.doesNotMatch(await chart.textContent(), /NaN|Infinity|undefined/);
+}
+async function verifyFiguresDialog(page, chart) {
+  await chart.getByRole("button", { name: "Every figure", exact: true }).click();
+  const figures = chart.getByRole("dialog", { name: "Every published time" });
+  await figures.waitFor();
+  assert.equal(await figures.locator("table").count(), 3);
+  await verifyAccessibility(page, "index.html dialog", { name: "desktop" });
+  await page.keyboard.press("Escape");
+  await figures.waitFor({ state: "hidden" });
 }
 async function verifyHomepageMenu(page, origin) {
   await page.setViewportSize({ width: 390, height: 844 });
@@ -163,6 +228,7 @@ async function verifyHomepageMenu(page, origin) {
   const button = page.locator(selectors.homeMenu);
   await button.click();
   await page.locator(selectors.nav).getByRole("link", { name: "Guide", exact: true }).waitFor();
+  await verifyAccessibility(page, "index.html menu", { name: "phone" });
   await page.keyboard.press("Escape");
   assert.equal(await button.getAttribute("aria-expanded"), "false", "The menu did not close");
   assert(

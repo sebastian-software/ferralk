@@ -1,79 +1,111 @@
 import type { ArdoMetaFunction } from "ardo/runtime";
 
-import { MonoActions, MonoProductPage } from "ferramenta-family/monografie";
-import { opening } from "ferramenta-family/photography/ferralk";
+import {
+  MonoActions,
+  MonoHeroInstall,
+  MonoInterlude,
+  MonoProductPage,
+} from "ferramenta-family/monografie";
+import { opening, speed as trays } from "ferramenta-family/photography/ferralk";
 import { displayName, WORKSHOP } from "ferramenta-family/registry";
 
-import { ferralk, samples } from "../components/home-data";
-import { Fit, Policy, Speed, Verification } from "../components/home-engine";
-import { Explainer, Names, Pruning } from "../components/home-reading";
-import { rustVersion, version } from "../data/site.json";
+import { corpus, ferralk, published, speedTask } from "../components/home-data";
+import { Architecture, Policy, Speed, Verification } from "../components/home-engine";
+import { Finale } from "../components/home-finale";
+import { Capabilities, Names, Patterns, Pruning } from "../components/home-reading";
+import { FirstProgram } from "../components/stages";
+import { rustVersion } from "../data/site.json";
 
 // oxlint-disable-next-line react/only-export-components -- Ardo reads route metadata.
 export const meta: ArdoMetaFunction = () => [
-  { title: "Ferralk — Find files. Skip whole folders." },
+  { title: "Ferralk — The fastest pure-Rust glob matcher and walker" },
   {
     name: "description",
     content:
-      "Pure-Rust glob matcher and parallel file walker. Prune folders from your pattern before opening them, preserve native byte filenames and outpace ignore, walkdir and zlob.",
+      "Pure-Rust glob matching and parallel file walking. Ferralk starts in the folders your glob names, keeps file names as bytes and follows .gitignore the way Git does.",
   },
 ];
 // oxlint-disable-next-line react/only-export-components -- Ardo reads the route layout.
 export const handle = { layout: "bare" };
 
-const releaseLine = version.split(".").slice(0, 2).join(".");
-const { measured, tasks } = samples.speed;
-const rootsTask = tasks.find((task) => task.id === "roots");
-const ignoreRoots = rootsTask?.rows.find((row) => row.id === "ignore");
-if (!rootsTask || !ignoreRoots) throw new Error("Missing named folder benchmark.");
-const speedup = ignoreRoots.ratio.toFixed(1);
-const rootsTime = `${rootsTask.ferralk.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${rootsTask.unit}`;
+const named = speedTask("roots");
+const speedup = (published(named, "ignore-pruned") / published(named, "ferralk")).toFixed(1);
 
-const install = {
-  label: "08 / Installation",
-  title: <span id="start">Start with a file list.</span>,
-  lead: (
+const COMMANDS = [
+  {
+    value: "walker",
+    label: "Search folders",
+    command: "cargo add ferralk",
+    note: "The walker, with the matcher included.",
+  },
+  {
+    value: "matcher",
+    label: "Match paths",
+    command: "cargo add ferralk-glob",
+    note: "The matcher alone, for paths you already have.",
+  },
+];
+
+const hero = {
+  product: "ferralk",
+  photo: opening,
+  instrumentLabel: opening.alt,
+  title: displayName(ferralk),
+  subtitle: (
     <>
-      Both crates use pure Rust and require Rust {rustVersion} or newer. Choose the walker to search
-      a project or the matcher to filter paths you already have.
+      The fastest <span className="fk-keep">pure-Rust</span> glob matcher and walker.
     </>
   ),
-  commands: [
+  pitch: (
+    <>
+      <p>
+        On the Linux kernel, React and Home Assistant, Ferralk beat every Rust and Node.js library
+        we measured. It starts in the folders your glob names and leaves the rest closed.
+      </p>
+      <MonoHeroInstall
+        commands={COMMANDS.map(({ value, label, command }) => ({ id: value, label, command }))}
+      />
+    </>
+  ),
+  figures: [
     {
-      value: "walker",
-      label: "Search folders",
-      command: "cargo add ferralk",
-      note: "Includes the pattern matcher.",
+      value: `${speedup}×`,
+      label: "as fast as the ignore crate pruned by hand, finding C files in two kernel folders",
+      href: "#speed",
     },
     {
-      value: "matcher",
-      label: "Match paths",
-      command: "cargo add ferralk-glob",
-      note: "Match in memory without touching disk.",
+      value: corpus.cases.toLocaleString("en-US"),
+      label: `recorded cases replayed on every pull request, ${String(corpus.git)} of them answered by Git`,
+      href: "#verification",
+    },
+    {
+      value: "0 unsafe",
+      label: "blocks in the matcher; the crate forbids them",
+      href: "#architecture",
+    },
+    {
+      value: `Rust ${rustVersion}`,
+      label: "or newer is all you need: no Zig toolchain, no C ABI",
+      href: "#install",
     },
   ],
+} as const;
+
+const install = {
+  label: "Installation",
+  title: <span id="start">Start with a file list.</span>,
+  lead: `Add the walker to search a project, or the matcher to filter paths you already have. Both need Rust ${rustVersion} or newer.`,
+  commands: COMMANDS,
+  after: <FirstProgram />,
 };
+
 export default function HomePage() {
   return (
     <MonoProductPage
-      hero={{
-        product: "ferralk",
-        photo: opening,
-        instrumentLabel: opening.alt,
-        kicker: `${ferralk.what} · ${releaseLine} · Rust`,
-        title: displayName(ferralk),
-        subtitle: "Give your build a head start.",
-        pitch: (
-          <>
-            Looking for source files? Ferralk starts in the folders your glob names and searches
-            them in parallel. On our Linux kernel checkout, it found the C files under{" "}
-            <code>fs</code> and <code>net</code> {speedup}× as fast as the <code>ignore</code>{" "}
-            crate. <a href="#example">See which folders it skips&nbsp;↓</a>
-          </>
-        ),
-      }}
+      hero={hero}
       guide="/guide/getting-started/"
       install={install}
+      finale={<Finale />}
       links={
         <MonoActions>
           <a href="/guide/getting-started/">Rust guide&nbsp;→</a>
@@ -85,21 +117,14 @@ export default function HomePage() {
       }
     >
       <Pruning />
-      <Speed
-        summary={
-          <>
-            On a {measured.repository.files.toLocaleString("en-US")}-file{" "}
-            {measured.repository.label} checkout, Ferralk found the C sources under <code>fs</code>{" "}
-            and <code>net</code> in {rootsTime}. That’s {speedup}× as fast as the{" "}
-            <code>ignore</code> crate in this run.
-          </>
-        }
-      />
-      <Explainer />
-      <Policy />
-      <Names />
+      <Capabilities />
+      <MonoInterlude {...trays} />
+      <Speed />
       <Verification />
-      <Fit />
+      <Architecture />
+      <Patterns />
+      <Names />
+      <Policy />
     </MonoProductPage>
   );
 }

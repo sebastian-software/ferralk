@@ -29,22 +29,23 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "ferralk"
-version = "1.2.1"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "277c4578a47de7aae5365d1e92a7bc379d4e3ae28ef02d1afecdfb75e2e99fd4"
+checksum = "2a5ecc222c9ddcdfed4527c476c46a26f743530e74758a3e67980fa393ce787e"
 dependencies = [
  "crossbeam-deque",
  "ferralk-glob",
  "libc",
  "memchr",
  "unicode-normalization",
+ "winapi-util",
 ]
 
 [[package]]
 name = "ferralk-glob"
-version = "1.2.1"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07655925ccc0d3cc80b6834261dff057a41c93f9194bc10d0f44a9a8f7a49fd5"
+checksum = "2dda1649a77ec5b80fbd391704def674653504dce471456acb9192dc8f4057fb"
 dependencies = [
  "memchr",
 ]
@@ -166,6 +167,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
+]
+
+[[package]]
+name = "winapi-util"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
 ]
 
 [[package]]

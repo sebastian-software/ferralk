@@ -44,23 +44,58 @@ console.log(
 
 /** The homepage reads on the Monografie page and keeps its published anchors. */
 function verifyHomepage(html) {
-  if (!html.includes('class="mono fk-home"')) {
-    throw new Error("The homepage should use the Monografie page.");
+  // The surface's class is generated; verifyDocsPages() checks that no other page has it.
+  if (!/class="mono [\w-]+ fk-home"/.test(html)) {
+    throw new Error("The homepage should use the Monografie page on the Foundry surface.");
   }
-  for (const id of ["overview", "example", "names", "speed", "verification", "start"]) {
+  for (const id of [
+    "overview",
+    "example",
+    "names",
+    "speed",
+    "policy",
+    "verification",
+    "fit",
+    "install",
+    "start",
+  ]) {
     if (!html.includes(`id="${id}"`)) {
       throw new Error(`Preserve the published homepage anchor #${id}.`);
     }
   }
   if (
     !html.includes('data-product="ferralk"') ||
-    !html.includes('data-placement="opening"') ||
+    !html.includes('class="mono-banner-photo"') ||
+    !html.includes("cargo add ferralk") ||
     !html.includes('class="mono-file-tree"')
   ) {
-    throw new Error("The homepage opening should include the Ferralk photograph and project tree.");
+    throw new Error("The homepage should open on the Ferralk photograph, with a project tree.");
   }
-  if (!/<ol class="fk-lines fk-code">[\s\S]*?<span style="color:#/i.test(html)) {
-    throw new Error("The homepage's Rust walk specimen must render syntax-highlighted tokens.");
+  if (!/<ol class="mono-source-lines">[\s\S]*?<span style="color:#/i.test(html)) {
+    throw new Error("The homepage's Rust specimens must render syntax-highlighted tokens.");
+  }
+  verifyFinale(html);
+}
+
+/** The closing band follows the installation and credits zlob, its license and its author. */
+function verifyFinale(html) {
+  const start = html.indexOf('id="work"');
+  if (start === -1 || start < html.indexOf('id="install"')) {
+    throw new Error("The closing band should follow the installation.");
+  }
+  for (const fragment of [
+    "https://github.com/dmtrKovalenko/zlob",
+    "Kovalenko",
+    "/blob/main/NOTICE",
+    "/blob/main/LICENSE-MIT",
+    "/blob/main/LICENSE-APACHE",
+    "https://palamedes.dev",
+    "https://ferrolink.dev",
+    "https://oss.sebastian-software.com",
+    "https://sebastian-consulting.com",
+  ]) {
+    if (!html.includes(fragment, start))
+      throw new Error(`The closing band is missing ${fragment}.`);
   }
 }
 

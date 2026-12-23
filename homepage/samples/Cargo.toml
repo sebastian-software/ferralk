@@ -12,6 +12,6 @@ publish = false
 [workspace]
 
 [dependencies]
-ferralk = "=1.2.1"
-ferralk-glob = "=1.2.1"
+ferralk = "=1.4.0"
+ferralk-glob = "=1.4.0"
 serde_json = "1"
