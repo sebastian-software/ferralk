@@ -159,37 +159,35 @@ export function SpeedComparison({ conditions, report }: SpeedComparisonProps) {
   const column = matching ? 0 : repositories.findIndex((entry) => entry.id === project);
   const where = matching ? "" : ` in ${repositories[column]?.label ?? ""}`;
   return (
-    <div className="fk-race">
-      <MonoRaceChart
-        title="Time for the same work"
-        description={
-          matching
-            ? "Ferralk is 1×, and a shorter bar took less time. Each library compiled the pattern in advance, except fast-glob, which reads it on every call."
-            : "Ferralk is 1×, and a shorter bar took less time. Every library had to find the same files before we timed it."
-        }
-        ariaLabel={`Time relative to Ferralk, ${task.label.toLowerCase()}${where}`}
-        rows={rowsFor(task, column)}
-        controls={
-          <>
+    <MonoRaceChart
+      title="Time for the same work"
+      description={
+        matching
+          ? "Ferralk is 1×, and a shorter bar took less time. Each library compiled the pattern in advance, except fast-glob, which reads it on every call."
+          : "Ferralk is 1×, and a shorter bar took less time. Every library had to find the same files before we timed it."
+      }
+      ariaLabel={`Time relative to Ferralk, ${task.label.toLowerCase()}${where}`}
+      rows={rowsFor(task, column)}
+      controls={
+        <>
+          <MonoSegmented
+            label="Task"
+            value={task.id}
+            options={TASKS.map(({ id, label }) => ({ value: id, label }))}
+            onChange={setTaskId}
+          />
+          {!matching && (
             <MonoSegmented
-              label="Task"
-              value={task.id}
-              options={TASKS.map(({ id, label }) => ({ value: id, label }))}
-              onChange={setTaskId}
+              label="Project"
+              value={project}
+              options={repositories.map(({ id, label }) => ({ value: id, label }))}
+              onChange={setProject}
             />
-            {!matching && (
-              <MonoSegmented
-                label="Project"
-                value={project}
-                options={repositories.map(({ id, label }) => ({ value: id, label }))}
-                onChange={setProject}
-              />
-            )}
-          </>
-        }
-        actions={<Evidence conditions={conditions} />}
-        reportLink={report}
-      />
-    </div>
+          )}
+        </>
+      }
+      actions={<Evidence conditions={conditions} />}
+      reportLink={report}
+    />
   );
 }

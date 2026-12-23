@@ -15,7 +15,7 @@ type EvidenceDialogProps = {
 export function EvidenceDialog({ action, title, subtitle, children }: EvidenceDialogProps) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="fk-dialog">
+    <>
       <button
         type="button"
         className={monoGhostButton}
@@ -35,6 +35,6 @@ export function EvidenceDialog({ action, title, subtitle, children }: EvidenceDi
       >
         {children}
       </MonoModal>
-    </div>
+    </>
   );
 }

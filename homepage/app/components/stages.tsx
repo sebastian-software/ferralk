@@ -42,7 +42,7 @@ function Stage<T extends { id: string }>({
         options={options}
         value={selected}
         onChange={setSelected}
-        link={link}
+        {...(link !== undefined && { link })}
       />
       {options.map((option) => {
         const entry = entries.find((candidate) => candidate.id === option.id);
