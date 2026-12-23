@@ -3,9 +3,7 @@
   "compilerOptions": {
     "allowJs": true,
     "skipLibCheck": true,
-    // Off because ferramenta-family 4 ships TypeScript sources, which are checked
-    // under these options and pass `undefined` to optional props.
-    "exactOptionalPropertyTypes": false,
+    "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
     "noImplicitReturns": true,
     "isolatedModules": true,

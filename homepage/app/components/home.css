@@ -1,22 +1,6 @@
 /* The homepage's own specimen rules on the Foundry surface. Scoped with fk-,
    colors from the --mono-* tokens the surface sets. */
 
-/* The Foundry header leaves dark ink on its search and menu buttons and a light
-   panel under the folded links' light text. Both need the dark surface's colors
-   here until the family package sets them. */
-.fk-home .mono-header .mono-menu-button,
-.fk-home .mono-header .mono-header-actions > button {
-  color: #f2eee6;
-}
-@media (max-width: 960px) {
-  .fk-home .mono-header .mono-menu {
-    background: #171a20;
-  }
-  .fk-home .mono-header .mono-menu nav a,
-  .fk-home .mono-header .mono-menu .mono-family {
-    border-bottom-color: rgba(255, 255, 255, 0.11);
-  }
-}
 /* Long choices wrap inside their control instead of widening a phone screen. */
 .fk-home .mono-seg {
   flex-wrap: wrap;
@@ -78,18 +62,6 @@
   overflow-wrap: anywhere;
 }
 
-/* The chart prints "1×" where its bars start, at zero. zlob is shorter than 1×
-   on React, so leave the start of the scale unlabeled. */
-.fk-race ol + [aria-hidden] span:first-child {
-  visibility: hidden;
-}
-.fk-dialog {
-  display: contents;
-}
-/* A long subtitle must not squeeze the button into a column of letters. */
-.fk-dialog button[aria-label^="Close"] {
-  flex: none;
-}
 .fk-heading {
   margin: 28px 0 8px;
   font: 600 15px/1.3 var(--mono-sans);
