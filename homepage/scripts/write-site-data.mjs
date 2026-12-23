@@ -1,12 +1,22 @@
 /* eslint-disable security/detect-non-literal-fs-filename -- Source and output paths come from the repository-owned document manifest. */
 import { highlightCode } from "ardo/vite";
-import { paperTheme } from "ferramenta-family/syntax";
+import { foundryTheme } from "ferramenta-family/syntax";
 import assert from "node:assert/strict";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { posix } from "node:path";
 import { format } from "oxfmt";
 
 import { documents } from "./site-pages.mjs";
+
+/** The options of every sample walk, broken to fit half a page. */
+const COLLECT_FILES = [
+  "    .options(",
+  "        WalkOptions::default()",
+  "            .files_only(true)",
+  "            .sort(true),",
+  "    )",
+  "    .collect()?;",
+];
 
 const repository = new URL("../../", import.meta.url);
 const routes = new URL("../app/routes/", import.meta.url);
@@ -86,18 +96,29 @@ if (corpus.zlob + corpus.git + corpus.fastGlob + corpus.handwritten !== corpus.c
   throw new Error("A corpus case has a source the homepage does not name.");
 await writeData("corpus.json", corpus);
 
-// Build-time Rust syntax highlighting for the homepage's walk specimen, using
-// Ferriki with the shared family theme.
+// Build-time syntax highlighting for the homepage's Rust, using Ferriki with
+// the family's Foundry theme.
 const homeSamples = JSON.parse(await readFile(new URL("home-samples.json", data), "utf8"));
-const walkCode = Object.fromEntries(
-  await Promise.all(
-    homeSamples.walk.queries.map(async ({ id, pattern, gitIgnore }) => [
-      id,
-      await highlightRustLines(walkQuerySource(pattern, gitIgnore)),
-    ]),
+await writeData("home-code.json", {
+  walk: await highlightAll(homeSamples.walk.queries, walkQuerySource),
+  scopes: await highlightAll(homeSamples.scopes.queries, scopeQuerySource),
+  matcher: await highlightAll(homeSamples.matcher.patterns, ({ pattern }) =>
+    patternSource(JSON.stringify(pattern)),
   ),
-);
-await writeData("walk-code.json", walkCode);
+  bytes: await highlightAll(homeSamples.bytes.patterns, ({ pattern }) =>
+    patternSource(bytesLiteral(pattern)),
+  ),
+  first: await highlightRustLines(homeSamples.first.source.trimEnd()),
+});
+
+/** The highlighted source of each entry, by its id. */
+async function highlightAll(entries, sourceOf) {
+  return Object.fromEntries(
+    await Promise.all(
+      entries.map(async (entry) => [entry.id, await highlightRustLines(sourceOf(entry))]),
+    ),
+  );
+}
 
 async function writeData(name, value) {
   const result = await format(name, JSON.stringify(value));
@@ -105,28 +126,53 @@ async function writeData(name, value) {
   await writeFile(new URL(name, data), result.code);
 }
 
-function walkQuerySource(pattern, gitIgnore) {
+function walkQuerySource({ pattern, gitIgnore }) {
   return [
     'let result = Walker::new(".")',
     `    .include("${pattern}")?`,
     `    .respect_git_ignore(${String(gitIgnore)})`,
-    "    .options(WalkOptions::default().files_only(true).sort(true))",
-    "    .collect()?;",
+    ...COLLECT_FILES,
   ].join("\n");
 }
 
+function scopeQuerySource({ include, exclude }) {
+  return [
+    'let result = Walker::new(".")',
+    `    .include("${include}")?`,
+    ...(exclude === null ? [] : [`    .exclude("${exclude}")?`]),
+    ...COLLECT_FILES,
+  ].join("\n");
+}
+
+function patternSource(literal) {
+  return [
+    "let pattern = Pattern::compile(",
+    `    ${literal},`,
+    "    PatternOptions::walker(),",
+    ")?;",
+    "pattern.is_match_glob_path(path)",
+  ].join("\n");
+}
+
+/** A Rust literal for a pattern: a byte string where it escapes a byte. */
+function bytesLiteral(pattern) {
+  return `${pattern.includes(String.raw`\x`) ? "b" : ""}"${pattern}"`;
+}
+
 async function highlightRustLines(source) {
-  const html = await highlightCode(source, "rust", { theme: paperTheme });
+  const html = await highlightCode(source, "rust", { theme: foundryTheme });
   const start = html.indexOf("<code>");
   const end = html.lastIndexOf("</code>");
   assert(start !== -1 && end > start, "Ferriki did not render a <code> block.");
   const renderedLines = html.slice(start + "<code>".length, end).split("\n");
   const rawLines = source.split("\n");
   assert.equal(renderedLines.length, rawLines.length, "Highlighted line count changed.");
-  return renderedLines.map((lineHtml, index) => parseHighlightedLine(lineHtml, rawLines[index]));
+  return renderedLines.map((lineHtml, index) => ({
+    tokens: highlightedTokens(lineHtml, rawLines[index]),
+  }));
 }
 
-function parseHighlightedLine(lineHtml, rawLine) {
+function highlightedTokens(lineHtml, rawLine) {
   const prefix = '<span class="line">';
   const suffix = "</span>";
   assert(
@@ -134,36 +180,19 @@ function parseHighlightedLine(lineHtml, rawLine) {
     `Unexpected highlighted line wrapper: ${lineHtml}`,
   );
   const inner = lineHtml.slice(prefix.length, -suffix.length);
-  const rawTokens = [
-    ...inner.matchAll(/<span style="color:(#[\da-f]{3,8})">([^<]*)<\/span>/gi),
-  ].map(([, color, text]) => ({
-    color,
-    text: decodeHtml(text),
-  }));
-  const indent = rawLine.length - rawLine.trimStart().length;
-  const tokens = stripLeadingSpaces(rawTokens, indent);
+  const tokens = [...inner.matchAll(/<span style="color:([^"]*)">([^<]*)<\/span>/g)].map(
+    ([, style, text]) => ({ color: style.split(";", 1)[0], text: decodeHtml(text) }),
+  );
   assert.equal(
-    `${" ".repeat(indent)}${tokens.map((token) => token.text).join("")}`,
+    tokens.map((token) => token.text).join(""),
     rawLine,
     "Highlighted tokens drifted from the Rust source line.",
   );
-  return { indent, tokens };
-}
-
-function stripLeadingSpaces(tokens, count) {
-  let remaining = count;
-  const result = [];
-  for (const token of tokens) {
-    if (remaining === 0) {
-      result.push(token);
-    } else if (token.text.length <= remaining) {
-      remaining -= token.text.length;
-    } else {
-      result.push({ color: token.color, text: token.text.slice(remaining) });
-      remaining = 0;
-    }
+  // Tabs let the stylesheet narrow the indentation on a phone.
+  if (tokens[0]) {
+    tokens[0].text = tokens[0].text.replace(/^ +/, (indent) => "\t".repeat(indent.length / 4));
   }
-  return result;
+  return tokens;
 }
 
 function decodeHtml(value) {

@@ -2,17 +2,20 @@
 //! and ferralk-glob crates at the versions pinned in Cargo.toml.
 //!
 //! `homepage/scripts/render-home-samples.mjs` runs this program and writes its
-//! output to `homepage/app/data/home-samples.json`. The walk builds its project
-//! in a fresh temporary directory, so the program needs a Unix filesystem: one
-//! folder of that project is made unreadable to show what a walk never opens.
+//! output to `homepage/app/data/home-samples.json`. The walks build their
+//! projects in fresh temporary directories, and the program needs a Unix
+//! filesystem: it makes folders unreadable to observe which ones a walk opens.
+//! The ignore samples need `git`, which has to agree with every verdict.
 
 use std::{
+    collections::BTreeSet,
     env,
     fmt::Write as _,
     fs,
+    io::Write as _,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process,
+    process::{self, Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -57,13 +60,89 @@ const WALK_QUERIES: [(&str, &str, bool); 3] = [
     ("unignored", "**/*.{ts,tsx}", false),
 ];
 
+/// A monorepo for the workbench, and three ways to name a part of it.
+const MONOREPO_FILES: [&str; 8] = [
+    "packages/ui/src/button.ts",
+    "packages/ui/src/icons/arrow.ts",
+    "packages/ui/dist/button.js",
+    "packages/api/src/server.ts",
+    "packages/api/node_modules/zod/index.ts",
+    "apps/web/src/main.ts",
+    "apps/web/public/worker.ts",
+    "docs/examples/setup.ts",
+];
+struct ScopeQuery {
+    id: &'static str,
+    include: &'static str,
+    exclude: Option<&'static str>,
+}
+const SCOPE_QUERIES: [ScopeQuery; 3] = [
+    ScopeQuery {
+        id: "named",
+        include: "{packages/ui,apps/web}/src/**/*.ts",
+        exclude: None,
+    },
+    ScopeQuery {
+        id: "star",
+        include: "packages/*/src/**/*.ts",
+        exclude: None,
+    },
+    ScopeQuery {
+        id: "exclude",
+        include: "packages/*/src/**/*.ts",
+        exclude: Some("**/node_modules/**"),
+    },
+];
+
+/// Two projects whose ignore files disagree, checked against Git itself.
+struct IgnoreCase {
+    id: &'static str,
+    rules: &'static [(&'static str, &'static str)],
+    files: &'static [&'static str],
+}
+const IGNORE_CASES: [IgnoreCase; 2] = [
+    IgnoreCase {
+        id: "nested",
+        rules: &[
+            (".gitignore", "*.log\n/target/\n"),
+            ("fixtures/.gitignore", "!golden.log\n"),
+        ],
+        files: &[
+            "server.log",
+            "src/main.rs",
+            "fixtures/golden.log",
+            "fixtures/latest.log",
+            "target/debug/app",
+            "tools/target/notes.md",
+        ],
+    },
+    IgnoreCase {
+        id: "parent",
+        rules: &[(
+            ".gitignore",
+            "build/\n!build/keep.txt\ncache/*\n!cache/keep.txt\n",
+        )],
+        files: &[
+            "build/app.js",
+            "build/keep.txt",
+            "cache/index.bin",
+            "cache/keep.txt",
+            "src/main.ts",
+        ],
+    },
+];
+
 /// Three file names that differ only in one letter's bytes.
 const BYTE_NAMES: [(&str, &[u8]); 3] = [
     ("UTF-8", b"caf\xc3\xa9.txt"),
     ("Latin-1", b"caf\xe9.txt"),
     ("Latin-1", b"caf\xe8.txt"),
 ];
-const BYTE_PATTERNS: [&[u8]; 3] = [b"*.txt", b"caf\xc3\xa9.txt", b"caf\xe9.txt"];
+const BYTE_PATTERNS: [(&str, &[u8]); 3] = [
+    ("latin-1", b"caf\xe9.txt"),
+    ("utf8", b"caf\xc3\xa9.txt"),
+    ("star", b"*.txt"),
+];
 
 fn main() {
     if let Err(error) = run() {
@@ -76,6 +155,8 @@ fn run() -> Result<(), Failure> {
     let samples = json!({
         "matcher": matcher()?,
         "walk": walk()?,
+        "scopes": scopes()?,
+        "ignores": ignores()?,
         "bytes": bytes()?,
     });
     println!("{}", serde_json::to_string_pretty(&samples)?);
@@ -96,62 +177,206 @@ fn matcher() -> Result<Value, Failure> {
 }
 
 fn walk() -> Result<Value, Failure> {
+    in_project("walk", |project| {
+        write_files(project, &PROJECT_FILES)?;
+        fs::create_dir_all(project.join(".git"))?;
+        fs::write(project.join(".gitignore"), GIT_IGNORE)?;
+        let queries = WALK_QUERIES
+            .iter()
+            .map(|&(id, pattern, git_ignore)| {
+                let walker = Walker::new(".")
+                    .include(pattern)?
+                    .respect_git_ignore(git_ignore);
+                // Before the lock below, so the probe sees every folder alike.
+                let opened = opened_folders(&walker, &folders(&PROJECT_FILES))?;
+                let result = locked(Path::new(UNREADABLE), || collect(&walker))??;
+                Ok(json!({
+                    "id": id,
+                    "pattern": pattern,
+                    "gitIgnore": git_ignore,
+                    "opened": opened,
+                    "paths": result.paths,
+                    "errors": result.errors,
+                }))
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        Ok(json!({
+            "files": PROJECT_FILES,
+            "gitIgnore": GIT_IGNORE,
+            "unreadable": UNREADABLE,
+            "queries": queries,
+        }))
+    })
+}
+
+fn scopes() -> Result<Value, Failure> {
+    in_project("scopes", |project| {
+        write_files(project, &MONOREPO_FILES)?;
+        let queries = SCOPE_QUERIES
+            .iter()
+            .map(|query| {
+                let mut walker = Walker::new(".").include(query.include)?;
+                if let Some(exclude) = query.exclude {
+                    walker = walker.exclude(exclude)?;
+                }
+                Ok(json!({
+                    "id": query.id,
+                    "include": query.include,
+                    "exclude": query.exclude,
+                    "opened": opened_folders(&walker, &folders(&MONOREPO_FILES))?,
+                    "paths": collect(&walker)?.paths,
+                }))
+            })
+            .collect::<Result<Vec<_>, Failure>>()?;
+        Ok(json!({ "files": MONOREPO_FILES, "queries": queries }))
+    })
+}
+
+/// Ferralk's verdicts under each set of ignore files, asserted equal to the
+/// answers of `git check-ignore` on the same files.
+fn ignores() -> Result<Value, Failure> {
+    let cases = IGNORE_CASES
+        .iter()
+        .map(|case| {
+            in_project(case.id, |project| {
+                write_files(project, case.files)?;
+                git(project, &["init", "--quiet"], "")?;
+                for (file, rules) in case.rules {
+                    fs::write(project.join(file), rules)?;
+                }
+                let walker = Walker::new(".")
+                    .include("**")?
+                    .exclude("**/.gitignore")?
+                    .exclude(".git/**")?
+                    .respect_git_ignore(true);
+                let kept: BTreeSet<String> = collect(&walker)?.paths.into_iter().collect();
+                let ignored = git(
+                    project,
+                    &["check-ignore", "--no-index", "--stdin"],
+                    &case.files.join("\n"),
+                )?;
+                let ignored: BTreeSet<&str> = ignored.lines().collect();
+                for file in case.files {
+                    if kept.contains(*file) == ignored.contains(file) {
+                        return Err(format!("Ferralk and Git disagree on {file}").into());
+                    }
+                }
+                let rules: Vec<Value> = case
+                    .rules
+                    .iter()
+                    .map(|(file, text)| json!({ "file": file, "text": text }))
+                    .collect();
+                Ok(json!({ "id": case.id, "rules": rules, "files": case.files, "paths": kept }))
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Value::Array(cases))
+}
+
+/// Runs Git without the user's or the machine's configuration.
+fn git(project: &Path, arguments: &[&str], input: &str) -> Result<String, Failure> {
+    let mut child = Command::new("git")
+        .args(arguments)
+        .current_dir(project)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!("git {} failed", arguments.join(" ")).into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Runs `sample` inside a fresh temporary directory and removes it afterwards.
+fn in_project<T>(
+    name: &str,
+    sample: impl FnOnce(&Path) -> Result<T, Failure>,
+) -> Result<T, Failure> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let project = env::temp_dir().join(format!("ferralk-homepage-{}-{stamp}", process::id()));
-    let result = build_project(&project).and_then(|()| walk_project(&project));
-    // Make the locked folder removable again before cleaning up.
-    let _ = fs::set_permissions(project.join(UNREADABLE), fs::Permissions::from_mode(0o755));
+    let project =
+        env::temp_dir().join(format!("ferralk-homepage-{name}-{}-{stamp}", process::id()));
+    fs::create_dir_all(&project)?;
+    let previous: PathBuf = env::current_dir()?;
+    env::set_current_dir(&project)?;
+    let result = sample(&project);
+    env::set_current_dir(previous)?;
     fs::remove_dir_all(&project)?;
     result
 }
 
-fn build_project(project: &Path) -> Result<(), Failure> {
-    fs::create_dir_all(project.join(".git"))?;
-    for file in PROJECT_FILES {
+fn write_files(project: &Path, files: &[&str]) -> Result<(), Failure> {
+    for file in files {
         let path = project.join(file);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(path, "// A file of the homepage's sample project.\n")?;
     }
-    fs::write(project.join(".gitignore"), GIT_IGNORE)?;
-    fs::set_permissions(project.join(UNREADABLE), fs::Permissions::from_mode(0o000))?;
-    if fs::read_dir(project.join(UNREADABLE)).is_ok() {
-        return Err(
-            "The sample needs a user who cannot read a 000 folder; do not run it as root.".into(),
-        );
-    }
     Ok(())
 }
 
-fn walk_project(project: &Path) -> Result<Value, Failure> {
-    let previous: PathBuf = env::current_dir()?;
-    env::set_current_dir(project)?;
-    let queries = WALK_QUERIES
+/// Every folder that holds one of `files`, directly or further down.
+fn folders(files: &'static [&'static str]) -> BTreeSet<&'static str> {
+    files
         .iter()
-        .map(|&(id, pattern, git_ignore)| query(id, pattern, git_ignore))
-        .collect::<Result<Vec<_>, _>>();
-    env::set_current_dir(previous)?;
-    Ok(json!({
-        "files": PROJECT_FILES,
-        "gitIgnore": GIT_IGNORE,
-        "unreadable": UNREADABLE,
-        "queries": queries?,
-    }))
+        .flat_map(|file| Path::new(file).ancestors().skip(1))
+        .filter_map(Path::to_str)
+        .filter(|folder| !folder.is_empty())
+        .collect()
 }
 
-fn query(id: &str, pattern: &str, git_ignore: bool) -> Result<Value, Failure> {
-    let result = Walker::new(".")
-        .include(pattern)?
-        .respect_git_ignore(git_ignore)
+/// Runs `action` while `folder` cannot be read, and restores it afterwards.
+fn locked<T>(folder: &Path, action: impl FnOnce() -> T) -> Result<T, Failure> {
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000))?;
+    let unreadable = fs::read_dir(folder).is_err();
+    let result = action();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o755))?;
+    if unreadable {
+        Ok(result)
+    } else {
+        Err("The sample needs a user who cannot read a 000 folder; do not run it as root.".into())
+    }
+}
+
+/// The folders a walk tries to open. Each one is made unreadable in turn: the
+/// walk reports an error for a folder it opens and none for one it leaves
+/// closed.
+fn opened_folders(
+    walker: &Walker,
+    folders: &BTreeSet<&'static str>,
+) -> Result<Vec<&'static str>, Failure> {
+    let mut opened = Vec::new();
+    for folder in folders {
+        let result = locked(Path::new(folder), || collect(walker))??;
+        if !result.errors.is_empty() {
+            opened.push(*folder);
+        }
+    }
+    Ok(opened)
+}
+
+struct Found {
+    paths: Vec<String>,
+    errors: Vec<Value>,
+}
+
+fn collect(walker: &Walker) -> Result<Found, Failure> {
+    let result = walker
+        .clone()
         .options(WalkOptions::default().files_only(true).sort(true))
         .collect()?;
-    let paths: Vec<String> = result
+    let paths = result
         .entries()
         .iter()
         .map(|entry| entry.relative_path().display().to_string())
         .collect();
-    let errors: Vec<Value> = result
+    let errors = result
         .errors()
         .iter()
         .map(|error| {
@@ -159,13 +384,7 @@ fn query(id: &str, pattern: &str, git_ignore: bool) -> Result<Value, Failure> {
             json!({ "error": error.to_string(), "cause": cause })
         })
         .collect();
-    Ok(json!({
-        "id": id,
-        "pattern": pattern,
-        "gitIgnore": git_ignore,
-        "paths": paths,
-        "errors": errors,
-    }))
+    Ok(Found { paths, errors })
 }
 
 fn bytes() -> Result<Value, Failure> {
@@ -181,13 +400,13 @@ fn bytes() -> Result<Value, Failure> {
         })
         .collect();
     let mut patterns = Vec::new();
-    for source in BYTE_PATTERNS {
+    for (id, source) in BYTE_PATTERNS {
         let pattern = Pattern::compile(source, PatternOptions::walker())?;
         let matches: Vec<bool> = BYTE_NAMES
             .iter()
             .map(|(_, name)| pattern.is_match_glob_path(name))
             .collect();
-        patterns.push(json!({ "pattern": escaped(source), "matches": matches }));
+        patterns.push(json!({ "id": id, "pattern": escaped(source), "matches": matches }));
     }
     Ok(json!({ "names": names, "patterns": patterns }))
 }

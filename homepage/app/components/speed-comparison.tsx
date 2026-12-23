@@ -1,187 +1,195 @@
-import { type ReactNode, useState } from "ardo/react";
+import type { ReactNode } from "ardo/react";
+
+import { useState } from "ardo/react";
 import {
-  MonoBarChart,
-  type MonoBarRow,
+  MonoRaceChart,
+  type MonoRaceRow,
   MonoSegmented,
-  MonoTableView,
+  MonoTableViewport,
 } from "ferramenta-family/monografie";
 
-import { samples } from "./home-data";
+import { EvidenceDialog } from "./evidence-dialog";
+import { formatTime, published, samples, type SpeedTask, speedTask } from "./home-data";
 
 /* Time for the same work, relative to Ferralk, from the published tables in
    docs/benchmark-evidence.md via app/data/home-samples.json. */
 
-const { speed } = samples;
-type TaskId = "match" | "roots" | "tree";
-const isTask = (value: string): value is TaskId =>
-  value === "match" || value === "roots" || value === "tree";
+const { repositories } = samples.speed.measured;
 
-const threads = `${String(speed.measured.threads)} threads`;
-const project = speed.measured.repository.label;
-/** The task in words, and what each tool is, in the order of the toggles. */
-const TASKS: Record<TaskId, { label: string; phrase: string; own: string }> = {
-  roots: {
+/** The bars of each task. The dialog lists every published library. */
+const TASKS = [
+  {
+    id: "roots",
     label: "Search named folders",
-    phrase: `finding the C sources under fs and net in the ${project}`,
-    own: `Rust, ${threads}`,
+    bars: ["zlob", "ignore-pruned", "tinyglobby", "fast-glob-node", "glob", "jwalk"],
   },
-  tree: {
+  {
+    id: "tree",
     label: "Search every folder",
-    phrase: `finding every C source in the ${project}`,
-    own: `Rust, ${threads}`,
+    bars: ["zlob", "ignore", "tinyglobby", "fast-glob-node", "glob", "jwalk"],
   },
-  match: {
+  {
+    id: "match",
     label: "Match one path",
-    phrase: "checking one path against a pattern",
-    own: "Rust",
+    bars: ["zlob", "wax", "globset", "picomatch", "fast-glob", "glob"],
   },
-};
-const ORDER: TaskId[] = ["roots", "tree", "match"];
-const SUBS: Record<TaskId, Record<string, string>> = {
-  roots: {
-    ignore: `Rust, ${threads}, pruning written by hand`,
-    tinyglobby: "Node.js",
-    zlob: `Zig, ${threads}`,
-  },
-  tree: {
-    zlob: `Zig, ${threads}`,
-    ignore: `Rust, ${threads}, globs as overrides`,
-    tinyglobby: "Node.js",
-  },
-  match: { zlob: "Zig", globset: "Rust", picomatch: "Node.js" },
-};
+] as const;
+type Task = (typeof TASKS)[number];
 
-function task(id: TaskId) {
-  const found = speed.tasks.find((entry) => entry.id === id);
-  if (!found) throw new Error(`The speed data has no ${id} task.`);
-  return found;
-}
+const kindOf = ({ kind }: { kind: string }) => (kind === "own" ? "Rust" : kind);
+const subOf = (row: SpeedTask["rows"][number]) =>
+  row.note === undefined ? kindOf(row) : `${kindOf(row)}, ${row.note}`;
 
-const time = (value: number, unit: string) =>
-  `${value.toLocaleString("en-US", { maximumFractionDigits: 2 })} ${unit}`;
-
-/** A round end for the scale, past the slowest bar, with ticks at its middle and end. */
-function scaleFor(id: TaskId) {
-  const slowest = Math.max(...task(id).rows.map((row) => row.ratio));
-  const scale = [2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 40].find((step) => step >= slowest) ?? 50;
-  const ticks = [...new Set([1, scale / 2, scale])].filter((tick) => tick >= 1);
-  return { scale, ticks };
-}
-
-function rowsFor(id: TaskId): MonoBarRow[] {
+/** Ferralk first, then the others from fastest to slowest. A library that wasn't timed has no bar. */
+function rowsFor(task: Task, column: number): MonoRaceRow[] {
+  const data = speedTask(task.id);
+  const own = published(data, "ferralk", column);
+  const bars: readonly string[] = task.bars;
+  const others = data.rows.flatMap((row) => {
+    const value = row.values[column];
+    if (!bars.includes(row.id) || value == null) return [];
+    return [
+      {
+        id: row.id,
+        label: row.label,
+        sub: `${subOf(row)} · ${formatTime(value, data.unit)}`,
+        value: value / own,
+      },
+    ];
+  });
+  others.sort((a, b) => a.value - b.value);
   return [
-    { id: "ferralk", label: "Ferralk", sub: TASKS[id].own, value: 1, own: true },
-    ...task(id).rows.map((row) => ({
-      id: row.id,
-      label: row.label,
-      sub: SUBS[id][row.id] ?? "",
-      value: row.ratio,
-    })),
+    {
+      id: "ferralk",
+      label: "Ferralk",
+      sub: `Rust · ${formatTime(own, data.unit)}`,
+      value: 1,
+      own: true,
+    },
+    ...others,
   ];
 }
 
-function describeFor(id: TaskId) {
-  const { ferralk, rows, unit } = task(id);
-  return function describe(row: MonoBarRow, cut: boolean) {
-    if (row.own === true) {
-      return (
-        <>
-          <b>Ferralk</b> is the baseline: 1× for {TASKS[id].phrase}, {time(ferralk, unit)}.
-        </>
-      );
-    }
-    const measured = rows.find((entry) => entry.id === row.id);
-    return (
-      <>
-        <b>{row.label}</b> needed {row.value.toFixed(2)}× as long as Ferralk for {TASKS[id].phrase}
-        {measured ? `, ${time(measured.value, unit)}` : ""}
-        {cut ? "; its bar runs past the end of the scale." : "."}
-      </>
-    );
-  };
-}
-
-/** Every figure of the chart as a table, with the measured times. */
-function Figures() {
+/** Every published time of one task. */
+function Figures({ task, columns }: { task: SpeedTask; columns: readonly string[] }) {
   return (
-    <MonoTableView>
-      <table className="mono-table">
+    <MonoTableViewport aria-label={`Published times, ${task.id}`}>
+      <table className="mono-table fk-figures">
         <thead>
           <tr>
-            <th scope="col">Task</th>
-            <th scope="col">Tool</th>
-            <th scope="col" className="mono-num">
-              Time
-            </th>
-            <th scope="col" className="mono-num">
-              Relative
-            </th>
+            <th scope="col">Library</th>
+            {columns.map((column) => (
+              <th key={column} scope="col" className="mono-num">
+                {column}
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody>
-          {ORDER.flatMap((id) => {
-            const { ferralk, rows, unit } = task(id);
-            return [
-              <tr key={`${id}-ferralk`}>
-                <td>{TASKS[id].label}</td>
-                <td>Ferralk</td>
-                <td className="mono-num">{time(ferralk, unit)}</td>
-                <td className="mono-num">1×</td>
-              </tr>,
-              ...rows.map((row) => (
-                <tr key={`${id}-${row.id}`}>
-                  <td>{TASKS[id].label}</td>
-                  <td>
-                    {row.label} <small>({SUBS[id][row.id]})</small>
+          {task.rows.map((row) => (
+            <tr key={row.id}>
+              <th scope="row">
+                {row.label} <small>{subOf(row)}</small>
+              </th>
+              {columns.map((column, index) => {
+                const value = row.values[index];
+                return (
+                  <td key={column} className="mono-num">
+                    {value == null ? "not timed" : formatTime(value, task.unit)}
                   </td>
-                  <td className="mono-num">{time(row.value, unit)}</td>
-                  <td className="mono-num">{row.ratio.toFixed(2)}×</td>
-                </tr>
-              )),
-            ];
-          })}
+                );
+              })}
+            </tr>
+          ))}
         </tbody>
       </table>
-    </MonoTableView>
+    </MonoTableViewport>
+  );
+}
+
+function EveryFigure() {
+  const projects = repositories.map(({ label }) => label);
+  return (
+    <>
+      <h4 className="fk-heading">Search named folders</h4>
+      <Figures task={speedTask("roots")} columns={projects} />
+      <h4 className="fk-heading">Search every folder</h4>
+      <Figures task={speedTask("tree")} columns={projects} />
+      <h4 className="fk-heading">Match one path</h4>
+      <Figures task={speedTask("match")} columns={["Match", "Non-match"]} />
+    </>
   );
 }
 
 export type SpeedComparisonProps = {
-  /** Text and links under the scale. */
-  after: ReactNode;
-  /** The measuring conditions beside the chart. */
+  /** The measuring conditions, shown in their own dialog. */
   conditions: ReactNode;
+  /** The way to the full report. */
+  report: ReactNode;
 };
 
-export function SpeedComparison({ after, conditions }: SpeedComparisonProps) {
-  const [id, setId] = useState<TaskId>("roots");
-  const { scale, ticks } = scaleFor(id);
+/** The two dialogs behind the chart: every figure, and how they were measured. */
+function Evidence({ conditions }: Pick<SpeedComparisonProps, "conditions">) {
   return (
-    <MonoBarChart
-      label={`Time for ${TASKS[id].phrase}, relative to Ferralk`}
-      title="Time for the same work"
-      description="Ferralk = 1×, the line through every row. A bar past it took longer, a shorter one was faster."
-      toggles={
-        <MonoSegmented
-          label="Task"
-          value={id}
-          options={ORDER.map((value) => ({ value, label: TASKS[value].label }))}
-          onChange={(value) => {
-            if (isTask(value)) setId(value);
-          }}
-        />
-      }
-      rows={rowsFor(id)}
-      scale={scale}
-      ticks={ticks}
-      describe={describeFor(id)}
-      after={
-        <>
-          {after}
-          <Figures />
-        </>
-      }
-      conditions={conditions}
-    />
+    <>
+      <EvidenceDialog
+        action="Every figure"
+        title="Every published time"
+        subtitle="Lower is better. All walkers that run in parallel used four threads."
+      >
+        <EveryFigure />
+      </EvidenceDialog>
+      <EvidenceDialog
+        action="How we measured"
+        title="How we measured"
+        subtitle="One Linux runner, a warm cache and the median of three jobs."
+      >
+        {conditions}
+      </EvidenceDialog>
+    </>
+  );
+}
+
+/** One bar per library for the chosen task and project, on a scale that fits the slowest. */
+export function SpeedComparison({ conditions, report }: SpeedComparisonProps) {
+  const [taskId, setTaskId] = useState<string>(TASKS[0].id);
+  const [project, setProject] = useState(repositories[0]?.id ?? "");
+  const task = TASKS.find((entry) => entry.id === taskId) ?? TASKS[0];
+  const matching = task.id === "match";
+  const column = matching ? 0 : repositories.findIndex((entry) => entry.id === project);
+  const where = matching ? "" : ` in ${repositories[column]?.label ?? ""}`;
+  return (
+    <div className="fk-race">
+      <MonoRaceChart
+        title="Time for the same work"
+        description={
+          matching
+            ? "Ferralk is 1×, and a shorter bar took less time. Each library compiled the pattern in advance, except fast-glob, which reads it on every call."
+            : "Ferralk is 1×, and a shorter bar took less time. Every library had to find the same files before we timed it."
+        }
+        ariaLabel={`Time relative to Ferralk, ${task.label.toLowerCase()}${where}`}
+        rows={rowsFor(task, column)}
+        controls={
+          <>
+            <MonoSegmented
+              label="Task"
+              value={task.id}
+              options={TASKS.map(({ id, label }) => ({ value: id, label }))}
+              onChange={setTaskId}
+            />
+            {!matching && (
+              <MonoSegmented
+                label="Project"
+                value={project}
+                options={repositories.map(({ id, label }) => ({ value: id, label }))}
+                onChange={setProject}
+              />
+            )}
+          </>
+        }
+        actions={<Evidence conditions={conditions} />}
+        reportLink={report}
+      />
+    </div>
   );
 }

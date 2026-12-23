@@ -1,22 +1,31 @@
-import type { ReactNode } from "ardo/react";
-
+// cspell:words Miri
 import { ArdoLink as Link } from "ardo/runtime";
 import {
   MonoChapter,
   MonoCredit,
+  monoGhostButton,
+  MonoLayerStack,
   MonoProofs,
   MonoTerms,
   MonoWide,
 } from "ferramenta-family/monografie";
-import { proof, speed as trays } from "ferramenta-family/photography/ferralk";
+import { proof } from "ferramenta-family/photography/ferralk";
 
-import { corpus, lowerFirst, palamedes, registryNote, samples, spelled } from "./home-data";
+import {
+  corpus,
+  formatTime,
+  kernelMatches,
+  published,
+  samples,
+  speedTask,
+  spelled,
+} from "./home-data";
 import { SpeedComparison } from "./speed-comparison";
 
-/* The homepage's engine chapters: speed, policy, verification and fit. */
+/* The homepage's engine chapters: speed, verification, architecture and policy. */
 
-const { speed } = samples;
-const { measured } = speed;
+const { measured } = samples.speed;
+const named = speedTask("roots");
 const measuredOn = new Date(`${measured.date}T00:00:00Z`).toLocaleDateString("en-US", {
   year: "numeric",
   month: "long",
@@ -24,197 +33,223 @@ const measuredOn = new Date(`${measured.date}T00:00:00Z`).toLocaleDateString("en
   timeZone: "UTC",
 });
 
-export function Policy() {
-  return (
-    <MonoChapter
-      id="policy"
-      label="04 / Walker options"
-      tone="sheet"
-      title="What should the build do with an error?"
-      lead="A code index can keep useful results from readable folders. A release build may need to stop at the first missing input. Choose how Ferralk reports errors and which paths it sees."
-    >
-      <MonoWide>
-        <MonoTerms
-          prose
-          columns={2}
-          items={[
-            {
-              term: "Git ignores, on demand",
-              description:
-                "Opt in to .gitignore and .ignore files. Nested rules and Git configuration are verified directly against Git’s own check-ignore.",
-            },
-            {
-              term: "Parallel, batched, or pooled",
-              description:
-                "Collect owned entries, stream into a callback, or pair WalkPool with arena-backed collect_batch() for repeated walks at peak speed.",
-            },
-            {
-              term: "Errors beside the result",
-              description:
-                "Unreadable folders are reported next to matched entries by default — or configure the walk to skip them or stop at the first error.",
-            },
-            {
-              term: "Deliberate pattern features",
-              description:
-                "Single * stays inside one folder like a shell. Recursive **, braces and extglob groups are on in the walker and opt-in in the matcher.",
-            },
-          ]}
-        />
-      </MonoWide>
-      <MonoCredit>
-        <Link to="/guide/usage/">Every default and the switch that changes it&nbsp;→</Link>
-      </MonoCredit>
-    </MonoChapter>
-  );
-}
-
 /** How the speed figures were measured, from the published evidence. */
 function Conditions() {
-  const { repository } = measured;
   return (
-    <>
-      <h3>How this was measured</h3>
+    <div className="fk-method">
       <p>
-        Recorded on {measuredOn} on a {measured.machine}, with Ferralk {measured.ferralk} at
-        revision {measured.revision}, the median of three independent jobs. Every parallel walker
-        used {spelled(measured.threads)} threads on a warm cache, and each had to find the same
-        files before it was timed.
+        {measuredOn}, on a {measured.machine}, with Ferralk {measured.ferralk} at revision{" "}
+        {measured.revision}. Each time is the median of three independent jobs. Every parallel
+        walker used {spelled(measured.threads)} threads.
+      </p>
+      {measured.repositories.map(({ id, label, tag, files, named: some, every }) => (
+        <p key={id}>
+          <b>
+            {label} {tag}
+          </b>
+          , {files.toLocaleString("en-US")} files. <code>{some.pattern}</code> finds{" "}
+          {some.matches.toLocaleString("en-US")}, <code>{every.pattern}</code> finds{" "}
+          {every.matches.toLocaleString("en-US")}.
+        </p>
+      ))}
+      <p>
+        The Ferralk bar is <code>collect_batch()</code> with new threads for each search. With a
+        reused <code>WalkPool</code> it is faster still; the full table lists both.
       </p>
       <p>
-        The {repository.label} at {repository.tag}: {repository.files.toLocaleString("en-US")}{" "}
-        files. <code>{repository.named.pattern}</code> finds{" "}
-        {repository.named.matches.toLocaleString("en-US")} of them,{" "}
-        <code>{repository.every.pattern}</code> finds{" "}
-        {repository.every.matches.toLocaleString("en-US")}.
+        We didn’t time tinyglobby on every folder of React, because it returned 13 more files than
+        the other libraries.
       </p>
       <p>
-        The matcher figure checks <code>{measured.matcher.path}</code> against{" "}
+        The matcher checks <code>{measured.matcher.path}</code> against{" "}
         <code>{measured.matcher.pattern}</code>, compiled in advance.
       </p>
-    </>
+      <p>
+        One machine and a warm cache can’t predict your project. The benchmarks are in the
+        repository, so you can run them on yours.
+      </p>
+    </div>
   );
 }
 
-export function Speed({ summary }: { summary: ReactNode }) {
+export function Speed() {
   return (
     <MonoChapter
       id="speed"
-      label="02 / Performance"
-      tone="graphite"
-      photo={{ ...trays, position: "left" }}
-      title="Start closer to the files."
+      label="Performance"
+      tone="steel"
+      title="Ahead of every Rust and Node.js library we tested."
       lead={
         <>
-          <p>{summary}</p>
           <p>
-            Naming folders cuts the search down before the first directory read. Parallel workers
-            share the remaining directories. Switch to a full scan to see how much the starting
-            point matters.
+            The fastest folder to read is the one you skip. Ferralk found{" "}
+            {kernelMatches.toLocaleString("en-US")} C files under <code>fs</code> and{" "}
+            <code>net</code> in {formatTime(published(named, "ferralk"), named.unit)}. The{" "}
+            <code>ignore</code> crate took{" "}
+            {formatTime(published(named, "ignore-pruned"), named.unit)}, with its pruning written by
+            hand.
+          </p>
+          <p>
+            The closest rival is zlob, written in Zig. When every folder has to be read, it is
+            nearly level on two projects and faster than Ferralk on React.
           </p>
         </>
       }
     >
-      <MonoWide>
-        <SpeedComparison
-          after={
-            <p>
-              The full comparison also covers React, Home Assistant, jwalk, walkdir, fast-glob, glob
-              and the native directory readers.{" "}
-              <Link to="/evidence/benchmarks/">Benchmark commands and limitations&nbsp;→</Link>
-            </p>
-          }
-          conditions={<Conditions />}
-        />
-      </MonoWide>
+      <SpeedComparison
+        conditions={<Conditions />}
+        report={<Link to="/evidence/benchmarks/">Commands, versions and limits&nbsp;→</Link>}
+      />
     </MonoChapter>
   );
 }
 
 export function Verification() {
-  const note = registryNote("Keep the reference, replace the runtime");
   return (
     <MonoChapter
       id="verification"
-      label="06 / Verification"
+      label="Verification"
+      title="Git decides what .gitignore means."
       photo={{ ...proof, position: "right" }}
-      tone="sheet"
-      title="Will it find the same files?"
       lead={
         <>
           <p>
-            Each pull request replays {corpus.cases.toLocaleString("en-US")} cases across{" "}
-            {corpus.topics} topics. The tests record where Ferralk follows zlob {corpus.zlobVersion}{" "}
-            and Git, and document {corpus.decided} deliberate differences.
+            Ignore rules are full of corner cases, so we ask Git. Every pull request replays{" "}
+            {corpus.git} cases against <code>git check-ignore</code>, on Linux and on Windows.
           </p>
-          <p>{note.body}</p>
+          <p>
+            Glob behavior is compared with recorded results from zlob {corpus.zlobVersion}. Where
+            Ferralk differs on purpose, the case links to the decision.
+          </p>
         </>
       }
     >
       <MonoProofs
-        className="fk-proofs"
         items={[
+          { label: "Answered by git check-ignore", value: corpus.git },
           { label: `Recorded from zlob ${corpus.zlobVersion}`, value: corpus.zlob },
-          { label: "Checked by Git’s own check-ignore", value: corpus.git },
           { label: "Shared with fast-glob, where the syntax overlaps", value: corpus.fastGlob },
           { label: "Written by hand for a policy or a past bug", value: corpus.handwritten },
         ]}
       />
       <MonoCredit>
-        Counted from the corpus folder of the repository.{" "}
-        <Link to="/evidence/verification/">How the verification works&nbsp;→</Link>
+        Fuzzing, Miri, AddressSanitizer and models of the thread scheduler look for what recorded
+        cases miss. <Link to="/evidence/verification/">How the verification works&nbsp;→</Link>
       </MonoCredit>
     </MonoChapter>
   );
 }
 
-/** Where Ferralk fits, and what it leaves out. */
-const FIT_TERMS = [
+const LAYERS = [
   {
-    term: "Search the disk",
+    code: "L1",
+    tone: "core",
+    role: "Path model",
+    title: "Native paths, compared as bytes",
+    metric: "Bytes",
+    status: "no text conversion",
+    chips: ["Raw bytes on Unix", "WTF-8 on Windows", "Native paths returned"],
+  },
+  {
+    code: "L2",
+    tone: "standard",
+    role: "ferralk-glob",
+    title: "Glob compiler and matcher",
+    metric: "0 unsafe",
+    status: "forbidden in the crate",
+    chips: ["Compile once, match often", "**, braces and extglobs", "Works without a disk"],
+  },
+  {
+    code: "L3",
+    tone: "optional",
+    role: "ferralk",
+    title: "Parallel walker and ignore rules",
+    metric: "Parallel",
+    status: "Git rules opt-in",
+    chips: [
+      "Starts in the named folders",
+      "Work-stealing threads",
+      "Nested .gitignore and .ignore",
+      "Native directory reader on Linux",
+    ],
+  },
+  {
+    code: "L4",
+    tone: "ecosystem",
+    role: "Rust API",
+    title: "Collect the files, visit them or stream them",
+    metric: "1.x",
+    status: "stable API",
+    chips: ["collect()", "collect_batch()", "visit()", "stream()", "WalkPool"],
+  },
+] as const;
+
+export function Architecture() {
+  return (
+    <MonoChapter
+      id="architecture"
+      label="Architecture"
+      title={<span id="fit">Two crates. Take only what you need.</span>}
+      lead="The walker brings the matcher along. If your program already has the paths, use the matcher on its own."
+    >
+      <MonoLayerStack
+        label="How Ferralk is built, from paths to API"
+        layers={LAYERS}
+        footerText="Ferralk is a Rust library. There is no npm package, command-line tool or C ABI, and it doesn’t read file contents or watch for changes."
+        footerActions={
+          <Link to="/architecture/decisions/" className={monoGhostButton}>
+            Design decisions
+          </Link>
+        }
+      />
+    </MonoChapter>
+  );
+}
+
+const POLICY_TERMS = [
+  {
+    term: "Errors next to the files",
     description: (
       <>
-        Run <code>cargo add ferralk</code> for the parallel walker and matcher together.
+        <code>Collect</code> is the default: you get the files and a list of what went wrong. Use{" "}
+        <code>Skip</code> to ignore unreadable folders or <code>Abort</code> to stop at the first.
       </>
     ),
   },
   {
-    term: "Match paths in memory",
-    description: (
-      <>
-        Run <code>cargo add ferralk-glob</code> when you already hold the paths and want minimal
-        dependencies.
-      </>
-    ),
-  },
-  {
-    term: "TypeScript applications",
-    description: (
-      <>
-        <a href={palamedes.docs}>Palamedes</a>, {lowerFirst(palamedes.what)}, runs on Ferralk. There
-        is no npm package of Ferralk itself.
-      </>
-    ),
-  },
-  {
-    term: "Deliberately out of scope",
+    term: "Off until you ask",
     description:
-      "File reading, filesystem watching, or a CLI. Ferralk hands your tool the file list fast and stays out of the way.",
+      "Git ignore rules, following symlinks, metadata and sorting are separate switches. None of them is on by default.",
+  },
+  {
+    term: "Stop when you have enough",
+    description:
+      "Take files one at a time from a stream, end a visit early, or cancel a running search from another thread.",
+  },
+  {
+    term: "Search again without the setup",
+    description: (
+      <>
+        An editor or a watch mode searches all day. A <code>WalkPool</code> keeps its threads
+        between searches.
+      </>
+    ),
   },
 ];
 
-export function Fit() {
+export function Policy() {
   return (
     <MonoChapter
-      id="fit"
-      label="07 / Integration"
-      title="Two crates. Take only what you need."
-      lead="Drop in the parallel walker for disk discovery, or the zero-unsafe matcher on its own."
+      id="policy"
+      label="Walker options"
+      title="What should your build do with an error?"
+      lead="A code index can work with the folders it could read. A release build should probably stop. Ferralk tells you what it couldn’t read and leaves the choice to you."
     >
       <MonoWide>
-        <MonoTerms prose items={FIT_TERMS} />
+        <MonoTerms prose columns={2} items={POLICY_TERMS} />
       </MonoWide>
       <MonoCredit>
-        <Link to="/guide/migration/">Coming from zlob, ignore or walkdir?&nbsp;→</Link>
+        <Link to="/guide/usage/">Every default and the switch that changes it&nbsp;→</Link>
       </MonoCredit>
     </MonoChapter>
   );
